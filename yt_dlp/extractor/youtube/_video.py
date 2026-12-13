@@ -1988,7 +1988,10 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
             microformats = traverse_obj(
                 prs, (..., 'microformat', 'playerMicroformatRenderer'),
                 expected_type=dict)
-            _, live_status, formats, _ = self._list_formats(video_id, microformats, video_details, prs, player_url_map)
+            # These https formats may have been kept because no SABR format replaced them;
+            # make sure a refetch does not replace them either
+            _, live_status, formats, _ = self._list_formats(
+                video_id, microformats, video_details, prs, player_url_map, prefer_sabr_live=False)
             is_live = live_status == 'is_live'
             start_time = time.time()
 
@@ -3397,7 +3400,7 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
             self.report_warning(f'Failed to parse xtags protobuf: {e!r}', only_once=True)
             return {}
 
-    def _extract_formats_and_subtitles(self, video_id, player_responses, player_url_map, live_status, duration):
+    def _extract_formats_and_subtitles(self, video_id, player_responses, player_url_map, live_status, duration, prefer_sabr_live=True):
         CHUNK_SIZE = 10 << 20
         ORIGINAL_LANG_VALUE = 10
         DEFAULT_LANG_VALUE = 5
@@ -3423,6 +3426,15 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
             all_formats = True
             self._downloader.deprecated_feature('[youtube] include_duplicate_formats extractor argument is deprecated. '
                                                 'Use formats=duplicate extractor argument instead')
+
+        # For live streams downloaded from the start and for post-live streams, a SABR format replaces
+        # the matching https format (which would be downloaded as DASH fragments). The SABR downloader
+        # fetches audio and video in one session, so one of them cannot silently stop while the other
+        # continues, and it can resume and deep rewind. https formats without a SABR equivalent are kept.
+        # Pass formats=duplicate to list both.
+        prefer_sabr_live = prefer_sabr_live and not all_formats and self._needs_live_processing(live_status)
+        # replaceable_stream_ids: claimed by a live https format that a SABR format may replace
+        sabr_stream_ids, replaceable_stream_ids, deferred_live_https_fmts = set(), set(), []
 
         def is_super_resolution(f_url=None, b64_xtags=None):
             return self.parse_xtags(f_url, b64_xtags).get('sr') == '1'
@@ -3775,13 +3787,19 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
                         fmt['target_duration'] = fmt_stream['targetDurationSec']
                         fmt['_itag'] = stream_id[0]
                         fmt['_client'] = client_name
+                        if prefer_sabr_live and stream_id[0]:
+                            replaceable_stream_ids.add(stream_id)
 
-                    https_fmts.append(fmt)
+                    https_fmts.append((stream_id, fmt))
 
-                for fmt in https_fmts:
+                for stream_id, fmt in https_fmts:
                     # Live adaptive https formats don't need chunk size and shouldn't be made dashy
                     if fmt.get('is_from_start'):
-                        yield fmt
+                        if stream_id in replaceable_stream_ids:
+                            # Yielded after all clients are processed, unless a SABR format replaces it
+                            deferred_live_https_fmts.append((stream_id, fmt))
+                        else:
+                            yield fmt
                         continue
                     if (all_formats or 'dashy' in format_types) and fmt['filesize']:
                         yield {
@@ -3867,14 +3885,10 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
 
                 for fmt_stream in streaming_formats:
                     stream_id = get_stream_id(fmt_stream)
-                    if not all_formats:
-                        if stream_id in stream_ids:
-                            continue
-
                     xtags = fmt_stream.get('xtags')
                     is_broken = False
                     if (
-                       (fmt_stream.get('qualityOrdinal').endswith('_SAVER')
+                       ((fmt_stream.get('qualityOrdinal') or '').endswith('_SAVER')
                         or fmt_stream.get('audioQuality') == 'AUDIO_QUALITY_ULTRALOW')
                        and client_name in ('android', 'android_vr', 'ios')
                        ):
@@ -3883,6 +3897,13 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
                         is_broken = True
 
                     if is_broken and skip_bad_formats:
+                        continue
+
+                    if not all_formats and stream_id in stream_ids and not (
+                        not is_broken
+                        and stream_id in replaceable_stream_ids
+                        and stream_id not in sabr_stream_ids
+                    ):
                         continue
 
                     fmt = process_format_stream(
@@ -3917,6 +3938,7 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
                     if stream_id[0]:
                         itags[stream_id[0]].add((proto, fmt.get('language')))
                         stream_ids.append(stream_id)
+                        sabr_stream_ids.add(stream_id)
 
                     yield fmt
 
@@ -4071,6 +4093,18 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
                             f['filesize'] = int_or_none(self._search_regex(
                                 r'/clen/(\d+)', f.get('fragment_base_url') or f['url'], 'file size', default=None))
                             yield f
+
+        replaced_itags = []
+        for stream_id, fmt in deferred_live_https_fmts:
+            if stream_id in sabr_stream_ids:
+                replaced_itags.append(stream_id[0])
+                continue
+            yield fmt
+        if replaced_itags:
+            self.write_debug(
+                f'{video_id}: Using SABR instead of https for live formats {", ".join(replaced_itags)}; '
+                'pass --extractor-args "youtube:formats=duplicate" to list both')
+
         yield subtitles
 
     def _extract_storyboard(self, player_responses, duration):
@@ -4167,7 +4201,7 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
 
         return int(now)
 
-    def _list_formats(self, video_id, microformats, video_details, player_responses, player_url_map, duration=None):
+    def _list_formats(self, video_id, microformats, video_details, player_responses, player_url_map, duration=None, prefer_sabr_live=True):
         live_broadcast_details = traverse_obj(microformats, (..., 'liveBroadcastDetails'))
         is_live = get_first(video_details, 'isLive')
         if is_live is None:
@@ -4181,7 +4215,8 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
                        else 'was_live' if live_content
                        else 'not_live' if False in (is_live, live_content)
                        else None)
-        *formats, subtitles = self._extract_formats_and_subtitles(video_id, player_responses, player_url_map, live_status, duration)
+        *formats, subtitles = self._extract_formats_and_subtitles(
+            video_id, player_responses, player_url_map, live_status, duration, prefer_sabr_live=prefer_sabr_live)
         if all(f.get('has_drm') for f in formats):
             # If there are no formats that definitely don't have DRM, all have DRM
             for f in formats:
