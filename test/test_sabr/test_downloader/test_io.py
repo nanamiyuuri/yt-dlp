@@ -1,5 +1,6 @@
 import io
 import os
+from unittest import mock
 from unittest.mock import MagicMock
 import pytest
 
@@ -249,8 +250,63 @@ class TestFormatIOBackend:
         backend.close()
         backend.remove()
 
+    def test_sync(self, fd, filename, backend_cls):
+        # Should flush the writer and keep the data available
+        backend = backend_cls(fd, filename)
+        with pytest.raises(ValueError, match='Backend writer not initialized'):
+            backend.sync()
+
+        backend.initialize_writer()
+        backend.write(EXAMPLE_DATA)
+        backend.sync()
+        assert len(backend) == len(EXAMPLE_DATA)
+        backend.close()
+        backend.remove()
+
+    def test_truncate(self, fd, filename, backend_cls):
+        # Should cut the stored data to the given length, and resume appending from there
+        backend = backend_cls(fd, filename)
+        backend.initialize_writer()
+        backend.write(b'AAABBB')
+        backend.close()
+
+        backend.truncate(3)
+        assert len(backend) == 3
+        assert backend.validate_length(3) is True
+
+        backend.initialize_writer(resume=True)
+        backend.write(b'CCC')
+        backend.close()
+
+        backend.initialize_reader()
+        assert backend.reader.read() == b'AAACCC'
+        backend.close()
+        backend.remove()
+
+    def test_truncate_requires_closed(self, fd, filename, backend_cls):
+        backend = backend_cls(fd, filename)
+        backend.initialize_writer()
+        backend.write(EXAMPLE_DATA)
+        with pytest.raises(ValueError, match='Backend must be closed before truncating'):
+            backend.truncate(1)
+        backend.close()
+        with pytest.raises(ValueError, match='length must be greater than or equal to 0'):
+            backend.truncate(-1)
+        backend.remove()
+
 
 class TestDiskFormatIOBackend:
+
+    def test_disk_sync_fsyncs(self, fd, filename):
+        # sync() should commit the data to storage
+        backend = DiskFormatIOBackend(fd, filename)
+        backend.initialize_writer()
+        backend.write(EXAMPLE_DATA)
+        with mock.patch('os.fsync', wraps=os.fsync) as fsync_mock:
+            backend.sync()
+        fsync_mock.assert_called_once_with(backend.writer.fileno())
+        backend.close()
+        backend.remove()
 
     def test_disk_write_read(self, fd, filename, tmp_path):
         # Should write a file to the disk

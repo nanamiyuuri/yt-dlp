@@ -372,7 +372,40 @@ class TestSabrFDFormatWriter:
 
         assert Path(filename).read_bytes() == SEGMENT_ONE_DATA + SEGMENT_THREE_DATA
         fd.report_warning.assert_called_once()
-        assert 'Missing segments detected in format 251: 2-3' in fd.report_warning.call_args.args[0]
+        assert fd.report_warning.call_args.args[0] == 'Missing segments detected in format 251: 2'
+
+    @pytest.mark.parametrize(('sequence_numbers', 'expected_warnings'), [
+        ([0, 1], []),
+        ([0, 2], ['Missing segments detected in format 251: 1']),
+        ([1, 5, 6, 9], [
+            'Missing segments detected in format 251: 2-4',
+            'Missing segments detected in format 251: 7-8',
+        ]),
+    ], ids=['contiguous_from_zero', 'gap_after_zero', 'multiple_gaps'])
+    def test_missing_segments_warning(self, fd, filename, info_dict, format_id, format_selector, sequence_numbers, expected_warnings):
+        # Should report each gap between sequence files with the exact range of missing segment numbers,
+        # including when the first sequence ends at segment 0
+        fd._hook_progress = MagicMock()
+        fd.report_warning = MagicMock()
+        writer = make_writer(fd, filename, info_dict)
+        writer.initialize_format(format_id, broadcast_id=BROADCAST_ID_1)
+
+        expected_data = b''
+        for sequence_number in sequence_numbers:
+            data = f'segment-{sequence_number}'.encode()
+            expected_data += data
+            writer.initialize_segment(make_init_part(
+                format_selector, format_id, sequence_number=sequence_number,
+                start_time_ms=sequence_number * 1000, content_length=len(data), total_segments=10))
+            writer.write_segment_data(make_data_part(
+                format_selector, format_id, sequence_number=sequence_number, total_segments=10, data=data))
+            writer.end_segment(make_end_part(
+                format_selector, format_id, sequence_number=sequence_number, total_segments=10))
+
+        writer.finish()
+
+        assert Path(filename).read_bytes() == expected_data
+        assert [call.args[0] for call in fd.report_warning.call_args_list] == expected_warnings
 
     def test_sequence_file_not_found_write(self, fd, filename, info_dict, format_id, format_selector):
         # Should raise an error if attempting to write segment data without initializing it first

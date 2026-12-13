@@ -126,9 +126,13 @@ class SabrFdSession:
             start_time_ms = JS_MAX_SAFE_INTEGER
 
         if self._enable_broadcast_deep_rewind and self.is_broadcast:
-            self.fd.report_warning(
-                'Enabled broadcast deep rewind. This feature is under development and experimental. '
-                'Unexpected behavior may occur and the integrity of the downloaded files cannot be guaranteed.')
+            if start_time_ms != 0:
+                self.fd.report_warning(
+                    'Broadcast deep rewind has no effect unless downloading from the start; pass --live-from-start')
+            else:
+                self.fd.report_warning(
+                    'Enabled broadcast deep rewind. This feature is under development and experimental. '
+                    'Unexpected behavior may occur and the integrity of the downloaded files cannot be guaranteed.')
 
         self.stream = SabrStream(
             urlopen=self.fd.ydl.urlopen,
@@ -432,43 +436,77 @@ class SabrFD(SabrFDBase):
 
         return format_groups
 
-    def real_download(self, filename, info_dict):
-        format_groups = self._group_formats_by_client(filename, info_dict)
-
-        is_test = self.params.get('test', False)
-        resume = self.params.get('continuedl', True)
-
+    @staticmethod
+    def _plan_sessions(format_groups):
+        # Each session downloads at most one audio, one video and one caption format together over one SABR stream.
+        # Sessions run one after another.
+        sessions = []
         for client_name, format_group in format_groups.items():
             formats = format_group['formats']
             audio_formats = (f for f in formats if f['format_type'] == 'audio')
             video_formats = (f for f in formats if f['format_type'] == 'video')
             caption_formats = (f for f in formats if f['format_type'] == 'caption')
             for audio_format, video_format, caption_format in itertools.zip_longest(audio_formats, video_formats, caption_formats):
-                format_str = join_nonempty(*[
-                    traverse_obj(audio_format, 'display_name'),
-                    traverse_obj(video_format, 'display_name'),
-                    traverse_obj(caption_format, 'display_name')], delim='+')
-                self.write_debug(f'Downloading formats: {format_str} ({client_name} client)')
-                session = SabrFdSession(
-                    fd=self,
-                    video_id=format_group.get('video_id'),
-                    info_dict=info_dict,
-                    video_format=video_format,
-                    audio_format=audio_format,
-                    caption_format=caption_format,
-                    resume=resume,
-                    is_test=is_test,
-                    server_abr_streaming_url=format_group['server_abr_streaming_url'],
-                    video_playback_ustreamer_config=format_group['video_playback_ustreamer_config'],
-                    initial_po_token=format_group['initial_po_token'],
-                    pot_callback=self._create_pot_callback(format_group['fetch_po_token_fn']),
-                    reload_callback=self._create_reload_callback(format_group['reload_config_fn']),
-                    heartbeat_callback=self._create_heartbeat_callback(format_group['extract_heartbeat_fn']),
-                    client_info=format_group['client_info'],
-                    live_from_start=format_group['live_from_start'],
-                    target_duration_sec=format_group.get('target_duration_sec', None),
-                    live_status=format_group.get('live_status'))
-                session.run()
+                sessions.append((client_name, format_group, audio_format, video_format, caption_format))
+        return sessions
+
+    @staticmethod
+    def _session_format_str(audio_format, video_format, caption_format):
+        return join_nonempty(*[
+            traverse_obj(audio_format, 'display_name'),
+            traverse_obj(video_format, 'display_name'),
+            traverse_obj(caption_format, 'display_name')], delim='+')
+
+    def _check_live_sessions(self, sessions):
+        # A live stream must be downloaded in a single session.
+        # As sessions run one after another, a later session would only start once the stream has ended
+        # (or an earlier session failed), leaving its formats incomplete or empty.
+        if len(sessions) <= 1:
+            return
+        if not any(format_group.get('live_status') == 'is_live' for _, format_group, *_ in sessions):
+            return
+        session_strs = ' then '.join(
+            f'{self._session_format_str(audio_format, video_format, caption_format)} ({client_name} client)'
+            for client_name, _, audio_format, video_format, caption_format in sessions)
+        raise DownloadError(
+            f'The selected formats cannot be downloaded together from this live stream. '
+            f'They would be downloaded one after another ({session_strs}), '
+            f'so the later ones would only start after the stream has ended. '
+            f'Select at most one video and one audio format, both from the same client; '
+            f'to restrict extraction to one client, use --extractor-args "youtube:player_client=CLIENT"')
+
+    def real_download(self, filename, info_dict):
+        format_groups = self._group_formats_by_client(filename, info_dict)
+
+        is_test = self.params.get('test', False)
+        resume = self.params.get('continuedl', True)
+
+        sessions = self._plan_sessions(format_groups)
+        self._check_live_sessions(sessions)
+
+        for client_name, format_group, audio_format, video_format, caption_format in sessions:
+            format_str = self._session_format_str(audio_format, video_format, caption_format)
+            self.write_debug(f'Downloading formats: {format_str} ({client_name} client)')
+            session = SabrFdSession(
+                fd=self,
+                video_id=format_group.get('video_id'),
+                info_dict=info_dict,
+                video_format=video_format,
+                audio_format=audio_format,
+                caption_format=caption_format,
+                resume=resume,
+                is_test=is_test,
+                server_abr_streaming_url=format_group['server_abr_streaming_url'],
+                video_playback_ustreamer_config=format_group['video_playback_ustreamer_config'],
+                initial_po_token=format_group['initial_po_token'],
+                pot_callback=self._create_pot_callback(format_group['fetch_po_token_fn']),
+                reload_callback=self._create_reload_callback(format_group['reload_config_fn']),
+                heartbeat_callback=self._create_heartbeat_callback(format_group['extract_heartbeat_fn']),
+                client_info=format_group['client_info'],
+                live_from_start=format_group['live_from_start'],
+                target_duration_sec=format_group.get('target_duration_sec', None),
+                live_status=format_group.get('live_status'))
+            session.run()
         return True
 
     def _create_heartbeat_callback(self, extract_heartbeat_fn) -> HeartbeatCallback | None:

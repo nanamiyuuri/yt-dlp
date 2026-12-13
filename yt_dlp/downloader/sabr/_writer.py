@@ -24,6 +24,10 @@ from yt_dlp.utils.progress import ProgressCalculator
 INIT_SEGMENT_ID = 'i'
 
 
+def _format_seq_range(start, end):
+    return str(start) if start == end else f'{start}-{end}'
+
+
 @dataclasses.dataclass
 class SabrFormatState:
     format_id: FormatId
@@ -354,10 +358,16 @@ class SabrFDFormatWriter:
         for sequence_file in sorted(
                 (sf for sf in self._sequence_files if sf.sequence.first_segment),
                 key=lambda s: s.sequence.first_segment.sequence_number):
-            if previous_seq_number and previous_seq_number + 1 != sequence_file.sequence.first_segment.sequence_number:
-                self.fd.report_warning(
-                    f'Missing segments detected in format {self.info_dict.get("format_id")}: '
-                    f'{previous_seq_number + 1}-{sequence_file.sequence.first_segment.sequence_number}')
+            first_seq_number = sequence_file.sequence.first_segment.sequence_number
+            if previous_seq_number is not None:
+                if first_seq_number > previous_seq_number + 1:
+                    self.fd.report_warning(
+                        f'Missing segments detected in format {self.info_dict.get("format_id")}: '
+                        f'{_format_seq_range(previous_seq_number + 1, first_seq_number - 1)}')
+                elif first_seq_number <= previous_seq_number:
+                    self.fd.report_warning(
+                        f'Overlapping segments detected in format {self.info_dict.get("format_id")}: '
+                        f'{_format_seq_range(first_seq_number, previous_seq_number)}')
             previous_seq_number = sequence_file.sequence.last_segment.sequence_number
             sequence_file.read_into(self.file)
             sequence_file.close()

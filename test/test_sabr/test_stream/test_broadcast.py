@@ -594,7 +594,7 @@ class TestBroadcastStall:
         # Should consider near live head based on consumed ranges and finish stream on stall
         # This should calculate a default broadcast_end_wait_sec of 10 seconds (as segment target duration * max_empty_requests = 2s * 3 = 6s))
         # Same as test_stream_stall_head_consumed_ranges but with heartbeat raising an error (should be ignored)
-        # should still finish stream on stall
+        # should wait for the unknown heartbeat limit, then finish stream on stall
         total_segments = 10
         segment_target_duration_ms = 2000
         dvr_segments = 7
@@ -632,9 +632,20 @@ class TestBroadcastStall:
 
         logger.trace.assert_any_call(
             'Near broadcast head detected based on consumed ranges of active formats: head seq (8) - tolerance (4)')
+        # Heartbeat cannot determine if the broadcast is live, so should keep waiting
+        # for broadcast_unknown_heartbeat_wait_sec (default 300s) before ending.
+        logger.warning.assert_any_call(
+            'Unable to determine whether the live stream is still live; waiting up to 300 seconds '
+            'for new segments before assuming it has ended')
         logger.debug.assert_any_call(
-            'No activity detected in 5 requests and 10.0 seconds. Near broadcast head and heartbeat indicates broadcast may no longer be live; assuming broadcast has ended.')
-        assert sabr_stream._stream_stall_tracker.stalled_requests == 5
+            'No activity detected in 5 requests and 10.0 seconds. Near broadcast head but heartbeat could not '
+            'determine if broadcast is still live; continuing to wait for segments (0.0/300 seconds).')
+        logger.debug.assert_any_call(
+            'Heartbeat has not determined whether broadcast is live for 300.0 seconds '
+            '(limit 300 seconds); no longer waiting for segments.')
+        logger.debug.assert_any_call(
+            'No activity detected in 155 requests and 310.0 seconds. Near broadcast head and heartbeat indicates broadcast may no longer be live; assuming broadcast has ended.')
+        assert sabr_stream._stream_stall_tracker.stalled_requests == 155
 
         # We will get all but the last 2 segments in this example
         assert_media_sequence_in_order(parts, audio_selector, total_segments - 2,
@@ -652,7 +663,7 @@ class TestBroadcastStall:
         # Should consider near live head based on consumed ranges and finish stream on stall
         # This should calculate a default broadcast_end_wait_sec of 10 seconds (as segment target duration * max_empty_requests = 2s * 3 = 6s))
         # Same as test_stream_stall_head_consumed_ranges but with heartbeat returning an invalid response
-        # should still finish stream on stall
+        # should wait for the unknown heartbeat limit, then finish stream on stall
         total_segments = 10
         segment_target_duration_ms = 2000
         dvr_segments = 7
@@ -690,9 +701,20 @@ class TestBroadcastStall:
 
         logger.trace.assert_any_call(
             'Near broadcast head detected based on consumed ranges of active formats: head seq (8) - tolerance (4)')
+        # Heartbeat cannot determine if the broadcast is live, so should keep waiting
+        # for broadcast_unknown_heartbeat_wait_sec (default 300s) before ending.
+        logger.warning.assert_any_call(
+            'Unable to determine whether the live stream is still live; waiting up to 300 seconds '
+            'for new segments before assuming it has ended')
         logger.debug.assert_any_call(
-            'No activity detected in 5 requests and 10.0 seconds. Near broadcast head and heartbeat indicates broadcast may no longer be live; assuming broadcast has ended.')
-        assert sabr_stream._stream_stall_tracker.stalled_requests == 5
+            'No activity detected in 5 requests and 10.0 seconds. Near broadcast head but heartbeat could not '
+            'determine if broadcast is still live; continuing to wait for segments (0.0/300 seconds).')
+        logger.debug.assert_any_call(
+            'Heartbeat has not determined whether broadcast is live for 300.0 seconds '
+            '(limit 300 seconds); no longer waiting for segments.')
+        logger.debug.assert_any_call(
+            'No activity detected in 155 requests and 310.0 seconds. Near broadcast head and heartbeat indicates broadcast may no longer be live; assuming broadcast has ended.')
+        assert sabr_stream._stream_stall_tracker.stalled_requests == 155
 
         # We will get all but the last 2 segments in this example
         assert_media_sequence_in_order(parts, audio_selector, total_segments - 2,
@@ -709,7 +731,7 @@ class TestBroadcastStall:
         # Should consider near live head based on consumed ranges and finish stream on stall
         # This should calculate a default broadcast_end_wait_sec of 10 seconds (as segment target duration * max_empty_requests = 2s * 3 = 6s))
         # Same as test_stream_stall_head_consumed_ranges but with heartbeat returning no response
-        # should still finish stream on stall
+        # should wait for the unknown heartbeat limit, then finish stream on stall
         total_segments = 10
         segment_target_duration_ms = 2000
         dvr_segments = 7
@@ -747,9 +769,20 @@ class TestBroadcastStall:
 
         logger.trace.assert_any_call(
             'Near broadcast head detected based on consumed ranges of active formats: head seq (8) - tolerance (4)')
+        # Heartbeat cannot determine if the broadcast is live, so should keep waiting
+        # for broadcast_unknown_heartbeat_wait_sec (default 300s) before ending.
+        logger.warning.assert_any_call(
+            'Unable to determine whether the live stream is still live; waiting up to 300 seconds '
+            'for new segments before assuming it has ended')
         logger.debug.assert_any_call(
-            'No activity detected in 5 requests and 10.0 seconds. Near broadcast head and heartbeat indicates broadcast may no longer be live; assuming broadcast has ended.')
-        assert sabr_stream._stream_stall_tracker.stalled_requests == 5
+            'No activity detected in 5 requests and 10.0 seconds. Near broadcast head but heartbeat could not '
+            'determine if broadcast is still live; continuing to wait for segments (0.0/300 seconds).')
+        logger.debug.assert_any_call(
+            'Heartbeat has not determined whether broadcast is live for 300.0 seconds '
+            '(limit 300 seconds); no longer waiting for segments.')
+        logger.debug.assert_any_call(
+            'No activity detected in 155 requests and 310.0 seconds. Near broadcast head and heartbeat indicates broadcast may no longer be live; assuming broadcast has ended.')
+        assert sabr_stream._stream_stall_tracker.stalled_requests == 155
 
         # We will get all but the last 2 segments in this example
         assert_media_sequence_in_order(parts, audio_selector, total_segments - 2,
@@ -760,6 +793,190 @@ class TestBroadcastStall:
         # Heartbeat should have been called at least once
         heartbeat_callback.assert_called()
         logger.debug.assert_any_call('Heartbeat callback returned no response, skipping heartbeat check')
+
+    @mock_time
+    def test_stream_stall_head_unknown_heartbeat_wait_disabled(self, logger, client_info):
+        # With broadcast_unknown_heartbeat_wait_sec=0, an inconclusive heartbeat should end the stream
+        # as soon as the stall is detected (no extra wait).
+        total_segments = 10
+        segment_target_duration_ms = 2000
+        dvr_segments = 7
+
+        def no_new_segments_func(parts, vpabr, url, request_number):
+            if request_number >= 9:
+                return []
+            return parts
+
+        profile = LiveAVProfile({
+            'total_segments': total_segments,
+            'segment_target_duration_ms': segment_target_duration_ms,
+            'dvr_segments': dvr_segments,
+            'custom_parts_function': no_new_segments_func,
+        })
+
+        heartbeat_callback = MagicMock()
+        heartbeat_callback.side_effect = Exception('heartbeat error')
+
+        sabr_stream, _, selectors = setup_sabr_stream_av(
+            sabr_response_processor=profile,
+            client_info=client_info,
+            logger=logger,
+            url=VALID_LIVE_URL,
+            broadcast_segment_target_duration_sec=segment_target_duration_ms // 1000,
+            heartbeat_callback=heartbeat_callback,
+            broadcast_unknown_heartbeat_wait_sec=0,
+        )
+        audio_selector, video_selector = selectors
+        assert sabr_stream.broadcast_unknown_heartbeat_wait_sec == 0
+        parts = collect_parts(sabr_stream)
+
+        logger.debug.assert_any_call(
+            'No activity detected in 5 requests and 10.0 seconds. Near broadcast head and heartbeat indicates broadcast may no longer be live; assuming broadcast has ended.')
+        assert sabr_stream._stream_stall_tracker.stalled_requests == 5
+        assert not any(
+            'Unable to determine whether the live stream is still live' in call.args[0]
+            for call in logger.warning.call_args_list)
+
+        assert_media_sequence_in_order(parts, audio_selector, total_segments - 2,
+                                       check_segment_total_segments=False)
+        assert_media_sequence_in_order(parts, video_selector, total_segments - 2,
+                                       check_segment_total_segments=False)
+
+    def test_unknown_heartbeat_wait_negative(self, logger, client_info):
+        with pytest.raises(ValueError, match='broadcast_unknown_heartbeat_wait_sec must be greater than or equal to 0'):
+            setup_sabr_stream_av(
+                client_info=client_info,
+                logger=logger,
+                url=VALID_LIVE_URL,
+                broadcast_unknown_heartbeat_wait_sec=-1,
+            )
+
+    @mock_time
+    def test_live_stall_unknown_heartbeat_allows_resume(self, logger, client_info):
+        # The streamer disconnects at the live head (no new segments) and the heartbeat
+        # fails while they are away. The stream should keep waiting, and download the
+        # segments once the streamer is back, instead of ending at the first failed heartbeat.
+        total_segments = 6
+        segment_target_duration_ms = 2000
+        max_empty_requests = 3
+        dvr_segments = 1  # so always at live head
+
+        start_empty_after_request = 1
+        resume_after_request = 20  # ~40 seconds of stall, well within the 300 second limit
+
+        heartbeat_callback = MagicMock()
+
+        def stall_then_resume(parts, vpabr, url, request_number):
+            if start_empty_after_request < request_number <= resume_after_request:
+                heartbeat_callback.side_effect = Exception('heartbeat error')
+                return []
+            # Need to set to not live so stream does end
+            heartbeat_callback.side_effect = None
+            heartbeat_callback.return_value = Heartbeat(
+                is_live=False, broadcast_id=LIVE_BROADCAST_ID, video_id='video_id')
+            return parts
+
+        profile = LiveAVProfile({
+            'total_segments': total_segments,
+            'segment_target_duration_ms': segment_target_duration_ms,
+            'dvr_segments': dvr_segments,
+            'custom_parts_function': stall_then_resume,
+        })
+
+        sabr_stream, rh, selectors = setup_sabr_stream_av(
+            sabr_response_processor=profile,
+            client_info=client_info,
+            logger=logger,
+            url=VALID_LIVE_URL,
+            broadcast_segment_target_duration_sec=segment_target_duration_ms // 1000,
+            max_empty_requests=max_empty_requests,
+            heartbeat_callback=heartbeat_callback,
+        )
+
+        parts = collect_parts(sabr_stream)
+
+        audio_selector, video_selector = selectors
+        assert_media_sequence_in_order(parts, audio_selector, total_segments)
+        assert_media_sequence_in_order(parts, video_selector, total_segments)
+
+        for r in rh.request_history[start_empty_after_request:resume_after_request]:
+            assert r.parts == []
+        assert any(r.parts for r in rh.request_history[resume_after_request:])
+
+        logger.warning.assert_any_call(
+            'Error occurred while calling heartbeat callback, skipping heartbeat check: heartbeat error')
+        logger.warning.assert_any_call(
+            'Unable to determine whether the live stream is still live; waiting up to 300 seconds '
+            'for new segments before assuming it has ended')
+        assert any(
+            'but heartbeat could not determine if broadcast is still live; continuing to wait for segments' in call.args[0]
+            for call in logger.debug.call_args_list)
+        # The inconclusive heartbeat state should be cleared once segments arrive again
+        assert sabr_stream._unknown_heartbeat_since is None
+
+    @mock_time
+    def test_live_stall_unknown_heartbeat_wait_resets_on_live_heartbeat(self, logger, client_info):
+        # The unknown heartbeat wait limit should restart if the heartbeat reports the broadcast
+        # is live in between failures, so the total stall can exceed the limit without ending the stream.
+        total_segments = 6
+        segment_target_duration_ms = 2000
+        max_empty_requests = 3
+        dvr_segments = 1  # so always at live head
+        unknown_wait_sec = 60  # ~30 requests at 2 seconds each
+
+        start_empty_after_request = 1
+        live_heartbeat_requests = range(30, 35)
+        resume_after_request = 60  # ~120 seconds of stall in total, but each unknown period is < 60 seconds
+
+        heartbeat_callback = MagicMock()
+
+        def stall_then_resume(parts, vpabr, url, request_number):
+            if start_empty_after_request < request_number <= resume_after_request:
+                if request_number in live_heartbeat_requests:
+                    heartbeat_callback.side_effect = None
+                    heartbeat_callback.return_value = Heartbeat(
+                        is_live=True, broadcast_id=LIVE_BROADCAST_ID, video_id='video_id')
+                else:
+                    heartbeat_callback.side_effect = Exception('heartbeat error')
+                return []
+            heartbeat_callback.side_effect = None
+            heartbeat_callback.return_value = Heartbeat(
+                is_live=False, broadcast_id=LIVE_BROADCAST_ID, video_id='video_id')
+            return parts
+
+        profile = LiveAVProfile({
+            'total_segments': total_segments,
+            'segment_target_duration_ms': segment_target_duration_ms,
+            'dvr_segments': dvr_segments,
+            'custom_parts_function': stall_then_resume,
+        })
+
+        sabr_stream, rh, selectors = setup_sabr_stream_av(
+            sabr_response_processor=profile,
+            client_info=client_info,
+            logger=logger,
+            url=VALID_LIVE_URL,
+            broadcast_segment_target_duration_sec=segment_target_duration_ms // 1000,
+            max_empty_requests=max_empty_requests,
+            heartbeat_callback=heartbeat_callback,
+            broadcast_unknown_heartbeat_wait_sec=unknown_wait_sec,
+        )
+
+        parts = collect_parts(sabr_stream)
+
+        audio_selector, video_selector = selectors
+        assert_media_sequence_in_order(parts, audio_selector, total_segments)
+        assert_media_sequence_in_order(parts, video_selector, total_segments)
+        assert any(r.parts for r in rh.request_history[resume_after_request:])
+
+        # Two separate unknown periods, neither of which hit the limit
+        unknown_wait_warnings = [
+            call for call in logger.warning.call_args_list
+            if call.args[0].startswith('Unable to determine whether the live stream is still live')]
+        assert len(unknown_wait_warnings) == 2
+        assert not any(
+            call.args[0].startswith('Heartbeat has not determined whether broadcast is live')
+            for call in logger.debug.call_args_list)
 
     @mock_time
     def test_stream_stall_head_consumed_ranges_with_heartbeat_broadcast_id_change(self, logger, client_info):

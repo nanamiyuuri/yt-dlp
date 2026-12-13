@@ -61,6 +61,29 @@ class FormatIOBackend(abc.ABC):
     def validate_length(self, expected_length):
         return len(self) == expected_length
 
+    def sync(self):
+        """Flush written data and make sure it is committed to storage"""
+        if not self.writer:
+            raise ValueError('Backend writer not initialized')
+        self.writer.flush()
+        self._sync()
+
+    @abc.abstractmethod
+    def _sync(self):
+        pass
+
+    def truncate(self, length):
+        """Truncate the stored data to the given length. The backend must not be open."""
+        if self._fp is not None:
+            raise ValueError('Backend must be closed before truncating')
+        if length < 0:
+            raise ValueError('length must be greater than or equal to 0')
+        self._truncate(length)
+
+    @abc.abstractmethod
+    def _truncate(self, length):
+        pass
+
     def remove(self):
         self.close()
         self._remove()
@@ -123,6 +146,16 @@ class DiskFormatIOBackend(FormatIOBackend):
     def _remove(self):
         self.fd.try_remove(self.filename)
 
+    def _sync(self):
+        os.fsync(self.writer.fileno())
+
+    def _truncate(self, length):
+        # Note: sanitize_open/locked_file do not support r+b
+        with open(self.filename, 'r+b') as f:
+            f.truncate(length)
+            f.flush()
+            os.fsync(f.fileno())
+
     def exists(self):
         return os.path.isfile(self.filename)
 
@@ -138,6 +171,13 @@ class MemoryFormatIOBackend(FormatIOBackend):
     def _reset(self):
         self._memory_store.seek(0)
         self._memory_store.truncate(0)
+
+    def _sync(self):
+        # Nothing to commit for in-memory data
+        pass
+
+    def _truncate(self, length):
+        self._memory_store.truncate(length)
 
     def __len__(self):
         # NOTE: due to Python's buffer protocol, this should not copy the data.

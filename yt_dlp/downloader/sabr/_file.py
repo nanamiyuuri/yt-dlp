@@ -80,11 +80,20 @@ class SequenceFile:
         if self.sequence.last_segments and not sequence_file_exists:
             raise DownloadError(f'Cannot find existing sequence {self.sequence_id} file')
 
-        # TODO(future): support basic recovery for when sequence is longer than expected.
-        #  this can happen if the download was stopped before the state file could be updated.
         if self.sequence.last_segments and not self.file.validate_length(self.sequence.sequence_content_length):
-            self.file.remove()
-            raise DownloadError(f'Existing sequence {self.sequence_id} file is not valid; removing')
+            expected_length = self.sequence.sequence_content_length
+            actual_length = len(self.file)
+            if 0 < expected_length < actual_length:
+                # The sequence file is only ever appended to, and the state is saved after each segment is appended.
+                # If the download was stopped between the two, the file has extra data for a segment that
+                # was never recorded. Drop it; that segment is not in the state so it will be downloaded again.
+                self.fd.write_debug(
+                    f'Sequence {self.sequence_id} file is {actual_length - expected_length} bytes longer than expected; '
+                    f'discarding the unrecorded data')
+                self.file.truncate(expected_length)
+            else:
+                self.file.remove()
+                raise DownloadError(f'Existing sequence {self.sequence_id} file is not valid; removing')
 
     @property
     def sequence_id(self):
@@ -173,6 +182,11 @@ class SequenceFile:
         # Segment file may not exist if no data was written
         if self.current_segment.exists():
             self.current_segment.read_into(self.file)
+
+        # Commit the segment to storage before the caller records it in the state file.
+        # Otherwise, after a crash or power loss, the state could describe data that never reached the disk,
+        # and the whole sequence would have to be discarded on resume.
+        self.file.sync()
 
         self.current_segment.remove()
         self.current_segment = None

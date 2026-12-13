@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import dataclasses
 import datetime as dt
+import enum
 import math
 import time
 import typing
@@ -29,7 +30,7 @@ from yt_dlp.extractor.youtube._proto.videostreaming import (
 )
 from yt_dlp.networking import Request, Response
 from yt_dlp.networking.exceptions import HTTPError, TransportError
-from yt_dlp.utils import RetryManager, int_or_none, parse_qs, str_or_none, traverse_obj
+from yt_dlp.utils import RetryManager, formatSeconds, int_or_none, parse_qs, str_or_none, traverse_obj
 
 from .exceptions import (
     BroadcastIdChanged,
@@ -74,6 +75,12 @@ DEFAULT_HOST_FALLBACK_THRESHOLD = 8
 DEFAULT_MAX_EMPTY_REQUESTS = 3
 DEFAULT_MIN_BROADCAST_END_WAIT_SEC = 10
 
+# How long to keep waiting for new segments at the head of a live broadcast
+# when the heartbeat cannot tell whether the broadcast is still live
+# (e.g. the heartbeat request failed, or returned a status we do not recognise).
+# Without this, a single failed heartbeat while the streamer is briefly disconnected ends the download.
+DEFAULT_UNKNOWN_HEARTBEAT_WAIT_SEC = 300
+
 # Window at the head of the broadcast to allow a stall to be recognized as a stream end.
 # Sometimes there are unreachable segments at the end of the livestream.
 # Current observations suggest a segment tolerance of 4 is sufficient.
@@ -85,7 +92,23 @@ DEFAULT_EXPIRY_THRESHOLD_SEC = 60
 
 # YouTube allows retrieval of segments max 7 days.
 # -1 hour leeway added for stability
-DEFAULT_MAX_REWIND_TIME_MS = (7 * 24 * 3600 * 1000) - 3600
+DEFAULT_MAX_REWIND_TIME_MS = (7 * 24 * 3600 * 1000) - (3600 * 1000)
+
+# Give up deep rewind after this many consecutive rewind requests that return no older segments
+DEFAULT_DEEP_REWIND_MAX_STALLED_REQUESTS = 10
+
+# Minimum time between warnings about skipped parts of a broadcast
+DEFAULT_SKIP_WARNING_INTERVAL_SEC = 60
+
+
+class DeepRewindState(enum.Enum):
+    IDLE = enum.auto()  # Not started, or nothing currently left to rewind
+    ACTIVE = enum.auto()  # Requesting segments from before the advertised DVR window
+    GAVE_UP = enum.auto()  # The server stopped returning older segments
+
+
+def _format_stream_time(ms: int) -> str:
+    return formatSeconds(ms // 1000) if ms >= 60_000 else f'{ms // 1000}s'
 
 
 @dataclasses.dataclass
@@ -149,6 +172,8 @@ class SabrStream:
     @param max_empty_requests: The maximum number of consecutive requests with no new segments before giving up.
     @param broadcast_end_wait_sec: The number of seconds to wait after the last received segment before considering the broadcast ended.
     @param broadcast_end_segment_tolerance: The number of segments before the broadcast head segment at which the broadcast is allowed to end. Defaults to 3.
+    @param broadcast_unknown_heartbeat_wait_sec: The number of seconds to keep waiting for new segments at the broadcast head
+        when the heartbeat callback cannot determine whether the broadcast is still live. 0 to not wait. Defaults to 5 minutes.
     @param post_live: Whether the broadcast is in post-live mode. Used to determine how to handle the end of the stream.
     @param video_id: The video ID of the YouTube video. Used for validating received data is for the correct video.
     @param retry_sleep_func: A function to calculate sleep time between retries. Takes the retry count as an argument.
@@ -203,6 +228,7 @@ class SabrStream:
         max_empty_requests: int | None = None,
         broadcast_end_wait_sec: int | None = None,
         broadcast_end_segment_tolerance: int | None = None,
+        broadcast_unknown_heartbeat_wait_sec: int | None = None,
         post_live: bool = False,
         video_id: str | None = None,
         retry_sleep_func: typing.Callable[[int], int] | None = None,
@@ -243,6 +269,11 @@ class SabrStream:
             self.max_empty_requests * self.processor.broadcast_segment_target_duration_sec)
         self.broadcast_end_wait_sec = broadcast_end_wait_sec or default_broadcast_end_wait_sec
         self.broadcast_end_segment_tolerance = broadcast_end_segment_tolerance or DEFAULT_BROADCAST_END_SEGMENT_TOLERANCE
+        self.broadcast_unknown_heartbeat_wait_sec = (
+            DEFAULT_UNKNOWN_HEARTBEAT_WAIT_SEC if broadcast_unknown_heartbeat_wait_sec is None
+            else broadcast_unknown_heartbeat_wait_sec)
+        if self.broadcast_unknown_heartbeat_wait_sec < 0:
+            raise ValueError('broadcast_unknown_heartbeat_wait_sec must be greater than or equal to 0')
         self.enable_broadcast_deep_rewind = enable_broadcast_deep_rewind or False
         self.expiry_threshold_sec = expiry_threshold_sec or DEFAULT_EXPIRY_THRESHOLD_SEC
         if self.expiry_threshold_sec <= 0:
@@ -254,6 +285,22 @@ class SabrStream:
 
         # Keep track if we got any new (not consumed) segments in the request.
         self._stream_stall_tracker = StreamStallTracker()
+        # When the heartbeat first failed to tell whether the broadcast is live during the current stall
+        self._unknown_heartbeat_since: float | None = None
+
+        # Reporting of parts of a broadcast skipped over (e.g. fell behind the DVR window)
+        self._last_skip_warning_time: float | None = None
+        self._skipped_ms_since_warning = 0
+        self._skips_since_warning = 0
+
+        # Broadcast deep rewind progress
+        self._deep_rewind_state = DeepRewindState.IDLE
+        # End sequence number of the rewound chain per format, as of the last check
+        self._deep_rewind_chain_ends: dict[str, int | None] = {}
+        # Consecutive rewind requests that did not return any older segments
+        self._deep_rewind_stalled_requests = 0
+        # Whether the last request sent included deep rewind buffered ranges
+        self._last_request_had_rewind = False
         self._next_request_wait_sec = 0
         self._sps_retry_manager: typing.Generator | None = None
         self._current_sps_retry = None
@@ -545,7 +592,10 @@ class SabrStream:
     def _process_live_metadata(self, part: UMPPart):
         live_metadata = protobug.load(part.data, LiveMetadata)
         self._log_part(part, protobug_obj=live_metadata)
+        player_time_before_ms = self.processor.player_time_ms
         result = self.processor.process_live_metadata(live_metadata)
+        if result.seek_sabr_parts:
+            self._report_broadcast_skip(player_time_before_ms, self.processor.player_time_ms)
         yield from result.seek_sabr_parts
         if result.broadcast_state_part:
             yield result.broadcast_state_part
@@ -593,7 +643,10 @@ class SabrStream:
     def _process_sabr_seek(self, part: UMPPart):
         sabr_seek = protobug.load(part.data, SabrSeek)
         self._log_part(part, protobug_obj=sabr_seek)
-        yield from self.processor.process_sabr_seek(sabr_seek).seek_sabr_parts
+        player_time_before_ms = self.processor.player_time_ms
+        result = self.processor.process_sabr_seek(sabr_seek)
+        self._report_broadcast_skip(player_time_before_ms, self.processor.player_time_ms)
+        yield from result.seek_sabr_parts
 
     def _process_sabr_error(self, part: UMPPart):
         sabr_error = protobug.load(part.data, SabrError)
@@ -731,57 +784,121 @@ class SabrStream:
         self.processor.player_time_ms = min_consumed_time_ms
         self.logger.trace(f'Updated player time ms to: {self.processor.player_time_ms} (+{difference}ms)')
 
+    def _report_broadcast_skip(self, from_ms: int, to_ms: int):
+        # Warn when the player time is moved forward past segments that have not been downloaded,
+        # usually because the download fell behind the DVR window and YouTube no longer has them.
+        if not self.processor.is_broadcast or to_ms - from_ms < self.processor.broadcast_est_segment_duration:
+            return
+
+        # It is only a gap if something before this point has already been downloaded.
+        # Otherwise the download simply starts later (e.g. the stream is longer than the DVR window).
+        if not any(
+            cr.start_time_ms < from_ms
+            for izf in self._active_initialized_formats()
+            for cr in izf.consumed_ranges
+        ):
+            return
+
+        self._skipped_ms_since_warning += to_ms - from_ms
+        self._skips_since_warning += 1
+
+        now = time.time()
+        if (
+            self._last_skip_warning_time is not None
+            and now - self._last_skip_warning_time < DEFAULT_SKIP_WARNING_INTERVAL_SEC
+        ):
+            self.logger.debug(f'Skipped stream from {from_ms}ms to {to_ms}ms (warning rate limited)')
+            return
+
+        if self._skips_since_warning == 1:
+            detail = (
+                f'from {_format_stream_time(from_ms)} to {_format_stream_time(to_ms)} '
+                f'({_format_stream_time(to_ms - from_ms)})')
+        else:
+            detail = (
+                f'totalling {_format_stream_time(self._skipped_ms_since_warning)} in {self._skips_since_warning} places, '
+                f'most recently from {_format_stream_time(from_ms)} to {_format_stream_time(to_ms)}')
+
+        message = (
+            f'Skipping part of the stream {detail}: YouTube no longer offers it, '
+            f'usually because the download fell behind the DVR window.')
+        if self.enable_broadcast_deep_rewind and self._deep_rewind_state is not DeepRewindState.GAVE_UP:
+            message += ' Deep rewind will try to download it.'
+        else:
+            message += ' This part will be missing from the download.'
+        self.logger.warning(message)
+
+        self._last_skip_warning_time = now
+        self._skipped_ms_since_warning = 0
+        self._skips_since_warning = 0
+
     # endregion
 
     # region: broadcast deep rewind
+    def _deep_rewind_pending(self) -> bool:
+        # Deep rewind is currently fetching older segments, so the stream should not be considered ended yet
+        return self.enable_broadcast_deep_rewind and self._deep_rewind_state is DeepRewindState.ACTIVE
+
+    def _mark_formats_seeking_for_rewind(self):
+        # While rewinding, a response may continue from either the rewound segments or the live segments,
+        # so the next segment received cannot be validated against the previously received one.
+        for izf in self._active_initialized_formats():
+            izf.seek_ms = 0
+
     def _process_broadcast_deep_rewind(self):
         # EXPERIMENTAL
-        # BEWARE: super janky code
-        # TODO(deep-rewind): check how post_live behaves
+        # Download segments from before the DVR window advertised by the server
+        # (e.g. streams with DVR disabled, or longer than the DVR window).
+        # In the next request, claim that everything up to the segment before the one we want next is buffered
+        # at the current player time, so the server continues from there.
         # TODO(deep-rewind): merge as much as possible into processor
         if (
             not self.processor.is_broadcast
             or not self.enable_broadcast_deep_rewind
+            or self._deep_rewind_state is DeepRewindState.GAVE_UP
             or self._missing_initialized_format()
         ):
             return
 
         max_seekable_time_ms: int | None = self._broadcast_state_value('max_seekable_time_ms')
         min_seekable_time_ms: int | None = self._broadcast_state_value('min_seekable_time_ms')
-        # TODO(deep-rewind): for non-DVR, min seekable ends up being the first-deep reminded segment, so this detection doesn't work
         if max_seekable_time_ms is None or min_seekable_time_ms is None:
             self.logger.debug('cannot deep rewind: max_seekable_time_ms/min_seekable_time_ms is unavailable')
-            # TODO(deep-rewind): seek to an expected segment and ensure that is validated
-            for izf in self._active_initialized_formats():
-                izf.seek_ms = 0
+            if self._deep_rewind_pending():
+                # A response to an earlier rewind request may still arrive
+                self._mark_formats_seeking_for_rewind()
             return
 
         # TODO(deep-rewind): temp solution to constant seeking and creating lots of new buffered ranges due to our anchor lagging behind DVR lower bound.
         #  Should probably allow anchor to catch up by multiple segments at a time?
+        segment_duration_ms = self.processor.broadcast_segment_target_duration_sec * 1000
         max_buffer_size = max_seekable_time_ms - min_seekable_time_ms
-        buffer = min(max_buffer_size, 20 * (self.processor.broadcast_segment_target_duration_sec * 1000))
-        if min_seekable_time_ms is not None and self.processor.player_time_ms < min_seekable_time_ms + buffer:
+        buffer = min(max_buffer_size, 20 * segment_duration_ms)
+        if self.processor.player_time_ms < min_seekable_time_ms + buffer:
             self.logger.debug(f'deep rewind skipped: allowing player time to get ahead of the lower bound by {buffer}ms')
-            # TODO(deep-rewind): seek to an expected segment and ensure that is validated
-            for izf in self._active_initialized_formats():
-                izf.seek_ms = 0
+            if self._deep_rewind_pending():
+                # A response to an earlier rewind request may still arrive
+                self._mark_formats_seeking_for_rewind()
             return
 
+        # Note: start_time_ms is only 0 when downloading from the start (--live-from-start or post-live)
         rewind_time_ms = max(0, self.processor.start_time_ms, max_seekable_time_ms - DEFAULT_MAX_REWIND_TIME_MS)
         if rewind_time_ms >= self.processor.player_time_ms:
             self.logger.trace(
                 f'skipping deep rewind: player_time_ms={self.processor.player_time_ms} is before rewind_time_ms={rewind_time_ms}')
             return
 
-        estimated_rewind_segment = max(0, (rewind_time_ms // (self.processor.broadcast_segment_target_duration_sec * 1000)) - 1)
+        estimated_rewind_segment = max(0, (rewind_time_ms // segment_duration_ms) - 1)
+        tolerance_ms = self.processor.broadcast_segment_target_duration_tolerance_ms
 
         injected_ranges = []
+        rewind_chain_ends: dict[str, int | None] = {}
+        rewind_complete = True
         for izf in self._active_initialized_formats():
             # Find last consumed range in cr chain at rewind_time_ms
-            tolerance_ms = self.processor.broadcast_segment_target_duration_tolerance_ms
             rewind_cr = find_consumed_range_by_time(
                 # When rewinding to 0, we cannot get segment 0, so it is expected there will not be a consumed range there.
-                time_ms=rewind_time_ms + (self.processor.broadcast_segment_target_duration_sec * 1000),
+                time_ms=rewind_time_ms + segment_duration_ms,
                 consumed_ranges=izf.consumed_ranges,
                 tolerance_ms=tolerance_ms)
 
@@ -792,27 +909,79 @@ class SabrStream:
                 if chains:
                     rewind_cr = chains[-1]
 
+            # Rewinding is done for this format once the chain from the rewind point
+            # reaches the chain at the current player time (both resolve to the same last range).
+            current_cr = find_consumed_range_by_time(
+                self.processor.player_time_ms, izf.consumed_ranges, tolerance_ms=tolerance_ms)
+            if rewind_cr is None or rewind_cr is not current_cr:
+                rewind_complete = False
+
+            rewind_chain_ends[str(izf.format_id)] = rewind_cr.end_sequence_number if rewind_cr else None
+
             # This range MUST be added to the end of buffered ranges.
             # The start_time_ms MUST be the same as player_time_ms
-            self.logger.trace(f'rewind cr: {rewind_cr}, est rewind segment: {estimated_rewind_segment}')
+            self.logger.trace(f'rewind cr: {rewind_cr}, current cr: {current_cr}, est rewind segment: {estimated_rewind_segment}')
             injected_ranges.append((izf.format_id, ConsumedRange(
                 start_time_ms=self.processor.player_time_ms, duration_ms=0, start_sequence_number=None,
                 end_sequence_number=estimated_rewind_segment if rewind_cr is None else rewind_cr.end_sequence_number)))
 
-            # Must mark format as seeking backwards otherwise will get segment mismatch error
-            # TODO(deep-rewind): add validation whether we got next segment at the player time OR at the rewind target CR.
-            izf.seek_ms = 0
+        if rewind_complete:
+            if self._deep_rewind_state is DeepRewindState.ACTIVE:
+                self.logger.info(
+                    f'Deep rewind finished: the download is now continuous from {self._rewind_point_str(rewind_time_ms)}')
+            self._deep_rewind_state = DeepRewindState.IDLE
+            self._deep_rewind_stalled_requests = 0
+            self._deep_rewind_chain_ends = {}
+            return
+
+        # Check whether the last rewind request returned any older segments
+        progressed = False
+        if self._last_request_had_rewind:
+            progressed = any(
+                end is not None and (self._deep_rewind_chain_ends.get(key) is None or end > self._deep_rewind_chain_ends[key])
+                for key, end in rewind_chain_ends.items())
+            if progressed:
+                self._deep_rewind_stalled_requests = 0
+            else:
+                self._deep_rewind_stalled_requests += 1
+                self.logger.debug(
+                    f'Deep rewind request returned no older segments '
+                    f'({self._deep_rewind_stalled_requests}/{DEFAULT_DEEP_REWIND_MAX_STALLED_REQUESTS})')
+        self._deep_rewind_chain_ends = rewind_chain_ends
+
+        if self._deep_rewind_stalled_requests >= DEFAULT_DEEP_REWIND_MAX_STALLED_REQUESTS:
+            self.logger.warning(
+                f'Deep rewind stopped: YouTube did not return any older segments in the last '
+                f'{DEFAULT_DEEP_REWIND_MAX_STALLED_REQUESTS} requests. The earlier part of the stream will be missing; '
+                f'run the same command again later to retry.')
+            self._deep_rewind_state = DeepRewindState.GAVE_UP
+            # The next segment received may not continue from the last rewound one
+            self._mark_formats_seeking_for_rewind()
+            return
+
+        if self._deep_rewind_state is DeepRewindState.IDLE:
+            self._deep_rewind_state = DeepRewindState.ACTIVE
+            self._deep_rewind_stalled_requests = 0
+            self.logger.info(f'Deep rewind: requesting segments from {self._rewind_point_str(rewind_time_ms)}')
 
         # Store injected ranges for the next request
-        if injected_ranges:
-            self._injected_consumed_ranges.extend(injected_ranges)
-            # Calculate hours from rewind_time_ms
-            hours = (max_seekable_time_ms - rewind_time_ms) // 3600000
-            # TODO(deep-rewind): once=true is not sufficient here, as the hours will change.
-            #  An event should be pushed up to the FD and logged there.
-            self.logger.warning(f'Attempting to deep-rewind up to {hours} hour(s)', once=True)
+        self._injected_consumed_ranges.extend(injected_ranges)
+        # Must mark format as seeking backwards otherwise will get segment mismatch error
+        # TODO(deep-rewind): add validation whether we got next segment at the player time OR at the rewind target CR.
+        self._mark_formats_seeking_for_rewind()
+
+        if progressed:
+            # Older segments are still coming, so there is no need to wait for the live edge between requests
+            self._next_request_wait_sec = 0
+
+    @staticmethod
+    def _rewind_point_str(rewind_time_ms: int) -> str:
+        if rewind_time_ms <= 0:
+            return 'the start of the stream'
+        return f'{_format_stream_time(rewind_time_ms)} into the stream'
 
     def _apply_injected_consumed_ranges(self, vpabr):
+        self._last_request_had_rewind = bool(self._injected_consumed_ranges)
         if not self._injected_consumed_ranges:
             return vpabr
 
@@ -907,6 +1076,11 @@ class SabrStream:
                 'Skipping end of stream check; not all enabled format selectors have an initialized format yet')
             return
 
+        # For post-live, the player time can reach the head well before deep rewind has fetched the older segments
+        if self._deep_rewind_pending():
+            self.logger.debug('Skipping end of stream check; deep rewind is still in progress')
+            return
+
         # Also check if player time is at the head of the stream for post-live
         #  (note max_seekable_time_ms == head_sequence_time_ms for post-live)
         if self._is_at_end_of_vod_stream() or self._player_time_near_broadcast_head(tolerant=False):
@@ -967,6 +1141,11 @@ class SabrStream:
             self.logger.debug('Not all enabled format selectors have an initialized format yet' + last_retry_msg)
             return
 
+        if self._deep_rewind_pending():
+            # Fail instead, so the download can be resumed and the rewind continued
+            self.logger.debug('Deep rewind is still in progress' + last_retry_msg)
+            return
+
         if not self.processor.post_live and self._heartbeat_is_live() is not False:
             self.logger.debug(
                 'Heartbeat does not indicate live broadcast has ended' + last_retry_msg)
@@ -1022,6 +1201,9 @@ class SabrStream:
 
         if not self._stream_stall_tracker.activity_detected:
             self._update_stall()
+        else:
+            # New segments arrived, so any previous inconclusive heartbeat no longer applies
+            self._unknown_heartbeat_since = None
 
         empty_requests = self._stream_stall_tracker.stalled_requests
         max_requests_reached = empty_requests >= self.max_empty_requests
@@ -1050,10 +1232,27 @@ class SabrStream:
 
             # TODO: add a timeout on how long heartbeat can indicate it is still live
             heartbeat_is_live = self._heartbeat_is_live()
+            if heartbeat_is_live is not None:
+                self._unknown_heartbeat_since = None
+
             if heartbeat_is_live:
                 self.logger.debug(
                     f'No activity detected in {empty_requests} requests and {seconds_since_last_activity:.1f} seconds. '
                     f'{context_msg} but heartbeat indicates broadcast is still live; continuing to wait for segments.')
+                return
+
+            if heartbeat_is_live is None and self._wait_for_unknown_heartbeat(
+                    context_msg, empty_requests, seconds_since_last_activity):
+                return
+
+            if self._deep_rewind_pending():
+                # Deep rewind gives up by itself if the server stops returning older segments
+                self.logger.debug(
+                    f'No activity detected in {empty_requests} requests and {seconds_since_last_activity:.1f} seconds. '
+                    f'{context_msg} but deep rewind is still in progress; not ending the stream yet.')
+                self._wait_for(max(
+                    self._next_request_backoff_ms() // 1000,
+                    self.processor.broadcast_segment_target_duration_sec))
                 return
 
             # In the case we only get one format at the start of a stream and stall, it should fail with a stall.
@@ -1073,6 +1272,45 @@ class SabrStream:
             f'Stream stalled; no activity detected in '
             f'{empty_requests} requests and {seconds_since_last_activity:.1f} seconds'
             f'{not_near_head_suffix}')
+
+    def _wait_for_unknown_heartbeat(self, context_msg: str, empty_requests: int, seconds_since_last_activity: float) -> bool:
+        # The heartbeat could not tell us whether the broadcast is still live
+        # (callback error, unrecognised status, invalid response, ...).
+        # Keep waiting for new segments for a limited time rather than ending the download straight away,
+        # as the streamer may only be temporarily disconnected.
+        # Returns True if we should continue waiting.
+        if (
+            self.processor.post_live
+            # No heartbeat available at all, so waiting will never give us an answer
+            or not self._heartbeat_callback
+            or self.broadcast_unknown_heartbeat_wait_sec <= 0
+        ):
+            return False
+
+        now = time.time()
+        if self._unknown_heartbeat_since is None:
+            self._unknown_heartbeat_since = now
+            self.logger.warning(
+                f'Unable to determine whether the live stream is still live; waiting up to '
+                f'{self.broadcast_unknown_heartbeat_wait_sec} seconds for new segments before assuming it has ended')
+
+        unknown_for_sec = now - self._unknown_heartbeat_since
+        if unknown_for_sec >= self.broadcast_unknown_heartbeat_wait_sec:
+            self.logger.debug(
+                f'Heartbeat has not determined whether broadcast is live for {unknown_for_sec:.1f} seconds '
+                f'(limit {self.broadcast_unknown_heartbeat_wait_sec} seconds); no longer waiting for segments.')
+            return False
+
+        self.logger.debug(
+            f'No activity detected in {empty_requests} requests and {seconds_since_last_activity:.1f} seconds. '
+            f'{context_msg} but heartbeat could not determine if broadcast is still live; '
+            f'continuing to wait for segments ({unknown_for_sec:.1f}/{self.broadcast_unknown_heartbeat_wait_sec} seconds).')
+
+        # Do not hammer the server (or the heartbeat endpoint) while waiting
+        self._wait_for(max(
+            self._next_request_backoff_ms() // 1000,
+            self.processor.broadcast_segment_target_duration_sec))
+        return True
 
     # endregion
 
@@ -1290,6 +1528,8 @@ class SabrStream:
                 parts.append('live')
             parts.append(f'{self.processor.broadcast_segment_target_duration_sec}s')
             parts.append('bid:' + (str_or_none(broadcast_id_from_url(self.url)) or 'n/a'))
+            if self.enable_broadcast_deep_rewind:
+                parts.append(f'dr:{self._deep_rewind_state.name.lower()}')
 
             if self.processor.broadcast_state:
                 parts.append(f'hs:{self.processor.broadcast_state.head_sequence_number}')

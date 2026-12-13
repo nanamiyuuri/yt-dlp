@@ -1,5 +1,6 @@
 import io
 from pathlib import Path
+from unittest import mock
 import pytest
 from yt_dlp.utils._utils import DownloadError
 from yt_dlp.downloader.sabr._io import MemoryFormatIOBackend, DiskFormatIOBackend
@@ -325,6 +326,93 @@ class TestSequenceFile:
             SequenceFile(
                 fd, format_filename=filename, sequence=resume_sequence,
                 segment_memory_file_limit=1, resume=True)
+
+    def test_resume_sequence_file_longer_than_expected(self, fd, filename, general_sequence):
+        # If the download stopped after a segment was appended to the sequence file but before the state
+        # was updated, the file is longer than the state says. The extra data should be dropped and
+        # the sequence resumed, rather than discarding the whole sequence.
+        segment_one_data = b'\x01' * GENERAL_SEGMENT_CONTENT_LENGTH
+        segment_two_data = b'\x02' * GENERAL_SEGMENT_CONTENT_LENGTH
+        sequence_file = SequenceFile(
+            fd, format_filename=filename,
+            sequence=Sequence(sequence_id=general_sequence.sequence_id), segment_memory_file_limit=1)
+        segment_one = generate_segment(1)
+        sequence_file.initialize_segment(segment_one)
+        sequence_file.write_segment_data(segment_one_data, segment_one.segment_id)
+        sequence_file.end_segment(segment_one.segment_id)
+
+        # State as saved after segment one
+        resume_sequence = Sequence(
+            sequence_id=sequence_file.sequence.sequence_id,
+            sequence_content_length=sequence_file.sequence.sequence_content_length,
+            first_segments=list(sequence_file.sequence.first_segments),
+            last_segments=list(sequence_file.sequence.last_segments))
+
+        # Segment two is appended, but the state is never updated
+        segment_two = generate_segment(2)
+        sequence_file.initialize_segment(segment_two)
+        sequence_file.write_segment_data(segment_two_data, segment_two.segment_id)
+        sequence_file.end_segment(segment_two.segment_id)
+        sequence_file.close()
+        assert Path(sequence_file.file.filename).stat().st_size == 2 * GENERAL_SEGMENT_CONTENT_LENGTH
+
+        resumed_sequence_file = SequenceFile(
+            fd, format_filename=filename, sequence=resume_sequence,
+            segment_memory_file_limit=1, resume=True)
+        assert Path(resumed_sequence_file.file.filename).stat().st_size == GENERAL_SEGMENT_CONTENT_LENGTH
+        assert resumed_sequence_file.current_length == GENERAL_SEGMENT_CONTENT_LENGTH
+        assert resumed_sequence_file.is_next_segment(segment_two)
+
+        # Segment two is downloaded again
+        resumed_sequence_file.initialize_segment(segment_two)
+        resumed_sequence_file.write_segment_data(segment_two_data, segment_two.segment_id)
+        resumed_sequence_file.end_segment(segment_two.segment_id)
+        resumed_sequence_file.close()
+
+        backend = MemoryFormatIOBackend(fd, filename)
+        backend.initialize_writer()
+        resumed_sequence_file.read_into(backend)
+        backend.close()
+        backend.initialize_reader()
+        assert backend.reader.read() == segment_one_data + segment_two_data
+        backend.close()
+        resumed_sequence_file.remove()
+
+    def test_resume_sequence_file_shorter_than_expected(self, fd, filename, general_sequence):
+        # If the sequence file is missing data the state says it has, it cannot be recovered
+        sequence_file = SequenceFile(
+            fd, format_filename=filename,
+            sequence=Sequence(sequence_id=general_sequence.sequence_id), segment_memory_file_limit=1)
+        segment_one = generate_segment(1)
+        sequence_file.initialize_segment(segment_one)
+        sequence_file.write_segment_data(GENERAL_SEGMENT_DATA, segment_one.segment_id)
+        sequence_file.end_segment(segment_one.segment_id)
+        sequence_file.close()
+
+        resume_sequence = Sequence(
+            sequence_id=general_sequence.sequence_id,
+            sequence_content_length=2 * GENERAL_SEGMENT_CONTENT_LENGTH,
+            first_segments=[segment_one],
+            last_segments=[segment_one, generate_segment(2)])
+        with pytest.raises(DownloadError, match='Existing sequence 1 file is not valid; removing'):
+            SequenceFile(
+                fd, format_filename=filename, sequence=resume_sequence,
+                segment_memory_file_limit=1, resume=True)
+        assert Path(sequence_file.file.filename).exists() is False
+
+    def test_end_segment_syncs_sequence_file(self, fd, filename, general_sequence):
+        # The sequence data should be committed to storage when a segment ends,
+        # before the caller records the segment in the state file
+        sequence_file = SequenceFile(
+            fd, format_filename=filename,
+            sequence=Sequence(sequence_id=general_sequence.sequence_id), segment_memory_file_limit=1)
+        segment_one = generate_segment(1)
+        sequence_file.initialize_segment(segment_one)
+        sequence_file.write_segment_data(GENERAL_SEGMENT_DATA, segment_one.segment_id)
+        with mock.patch.object(sequence_file.file, 'sync', wraps=sequence_file.file.sync) as sync_mock:
+            sequence_file.end_segment(segment_one.segment_id)
+        sync_mock.assert_called_once()
+        sequence_file.remove()
 
     def test_resume_successful(self, fd, filename, general_sequence, backend):
         # Should successfully resume if content length matches
