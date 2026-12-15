@@ -191,6 +191,20 @@ class TestLiveFromStartSabrFormats:
             ('299', 'https', False),
         ]
 
+    @pytest.mark.parametrize('po_token', [None, 'pot'])
+    def test_extra_live_client_does_not_split_formats(self, po_token):
+        # For live streams, the android client is added after the first client to get muxed m3u8 formats.
+        # Its formats must not replace or duplicate the first client's SABR formats.
+        formats = extract_formats([
+            make_player_response('tv_samsung'),
+            make_player_response('android', po_token=po_token),
+        ])
+        assert summarize(formats) == [
+            ('140', 'sabr', True),
+            ('299', 'sabr', True),
+        ]
+        assert all(f['_sabr_config']['client_name'] == 'tv_samsung' for f in formats)
+
     def test_format_without_quality_ordinal(self):
         player_response = make_player_response('tv', https=False)
         for fmt_stream in player_response['streamingData']['adaptiveFormats']:
