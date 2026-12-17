@@ -1,8 +1,23 @@
+import types
+
 import pytest
 
 from test.helper import FakeYDL
 from test.test_sabr.test_youtube_live_formats import VIDEO_ID, extract_formats, make_player_response
 from yt_dlp.downloader.sabr import SabrFD
+from yt_dlp.extractor import YoutubeIE
+
+
+def make_raw_player_response(client, **kwargs):
+    """Player response as returned by the API, before _extract_player_responses adds the client details"""
+    player_response = make_player_response(client, **kwargs)
+    player_response['streamingData'] = {
+        key: value for key, value in player_response['streamingData'].items() if not key.startswith('__yt_dlp_')}
+    return {
+        'videoDetails': {'videoId': VIDEO_ID, 'isLive': True},
+        'playabilityStatus': {'status': 'OK'},
+        **player_response,
+    }
 
 
 class YDL(FakeYDL):
@@ -242,3 +257,40 @@ class TestYoutubeSabrMergeSource:
             live_status='not_live', live_from_start=False)
         assert {f['format_id']: f['_sabr_config']['client_name'] for f in formats} == {'140': 'mweb', '299': 'web'}
         assert not any('_merge_source' in f or '_merge_source_alternatives' in f for f in formats)
+
+
+class TestExtraLiveClient:
+    """For live streams, _extract_player_responses adds a client (mweb or android) to get muxed m3u8 formats"""
+
+    @pytest.mark.parametrize('authenticated, clients, extra_client, client_itags', [
+        # Regression: 303 (web client) + 140 (mweb client) could not be downloaded from a live stream
+        (True, ['tv_downgraded', 'web'], 'mweb', {'tv_downgraded': (), 'mweb': ('140',)}),
+        (False, ['tv_samsung', 'visionos'], 'android', {'tv_samsung': (), 'android': ('140',)}),
+    ])
+    def test_selected_formats_download_together(self, monkeypatch, authenticated, clients, extra_client, client_itags):
+        ie = YoutubeIE(FakeYDL({
+            'live_from_start': True,
+            'extractor_args': {'youtube': {'player_skip': ['configs', 'js']}},
+        }))
+        monkeypatch.setattr(YoutubeIE, 'is_authenticated', property(lambda self: authenticated))
+        ie._jsc_director = types.SimpleNamespace(providers={'test': types.SimpleNamespace(is_available=lambda: True)})
+        monkeypatch.setattr(ie, 'fetch_po_token', lambda *args, **kwargs: 'pot')
+        requested = []
+
+        def extract_player_response(client, video_id, **kwargs):
+            requested.append(client)
+            return make_raw_player_response(client, https=False, itags=client_itags.get(client, ('299', '140')))
+
+        monkeypatch.setattr(ie, '_extract_player_response', extract_player_response)
+        prs, player_url_map = ie._extract_player_responses(clients, VIDEO_ID, None, 'web', {}, False, None)
+        assert extra_client in requested
+        *formats, _ = ie._extract_formats_and_subtitles(VIDEO_ID, prs, player_url_map, 'is_live', None)
+
+        ydl, info = select_youtube(formats, 'bv+ba')
+        video_client = clients[-1]
+        assert clients_of(info) == [('299', video_client), ('140', video_client)]
+
+        fd = SabrFD(ydl, {})
+        sessions = fd._plan_sessions(fd._group_formats_by_client('test.mp4', info))
+        assert len(sessions) == 1
+        fd._check_live_sessions(sessions)

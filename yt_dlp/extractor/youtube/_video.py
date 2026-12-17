@@ -80,8 +80,6 @@ STREAMING_DATA_INNERTUBE_CONTEXT = '__yt_dlp_innertube_context'
 STREAMING_DATA_EXTRACT_HEARTBEAT = '__yt_dlp_extract_heartbeat'
 STREAMING_DATA_IS_PREMIUM_SUBSCRIBER = '__yt_dlp_is_premium_subscriber'
 STREAMING_DATA_AVAILABLE_AT_TIMESTAMP = '__yt_dlp_available_at_timestamp'
-# Client that was only added to get muxed m3u8 formats for a live stream
-STREAMING_DATA_LIVE_HLS_CLIENT = '__yt_dlp_live_hls_client'
 
 PO_TOKEN_GUIDE_URL = 'https://github.com/yt-dlp/yt-dlp/wiki/PO-Token-Guide'
 
@@ -3204,11 +3202,9 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
                     if actual_client not in all_clients:
                         clients.append(client_name)
                         all_clients.add(actual_client)
-                        return actual_client
-            return None
+                        return
 
         is_jsc_enabled = any(p.is_available() for p in self._jsc_director.providers.values())
-        live_hls_clients = set()
         visitor_data = data_sync_id = None
         player_url_map = {}
         skipped_clients = {}
@@ -3323,7 +3319,6 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
                 sd[STREAMING_DATA_FETCH_SUBS_PO_TOKEN] = fetch_subs_po_token_func
                 sd[STREAMING_DATA_IS_PREMIUM_SUBSCRIBER] = is_premium_subscriber
                 sd[STREAMING_DATA_AVAILABLE_AT_TIMESTAMP] = self._get_available_at_timestamp(pr, video_id, client)
-                sd[STREAMING_DATA_LIVE_HLS_CLIENT] = client in live_hls_clients
                 for f in traverse_obj(sd, (('formats', 'adaptiveFormats'), ..., {dict})):
                     f[STREAMING_DATA_CLIENT_NAME] = client
                     f[STREAMING_DATA_FETCH_GVS_PO_TOKEN] = fetch_gvs_po_token_func
@@ -3342,13 +3337,9 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
                 ), {bool}, any,
             )):
                 if not self.is_authenticated:
-                    live_hls_client = append_client('android')
+                    append_client('android')
                 elif is_jsc_enabled:
-                    live_hls_client = append_client('mweb')
-                else:
-                    live_hls_client = None
-                if live_hls_client:
-                    live_hls_clients.add(live_hls_client)
+                    append_client('mweb')
 
             if (
                 # Is this a "made for kids" video that can't be downloaded with android_vr/visionos?
@@ -3521,14 +3512,6 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
         # the same client.
         mark_sabr_merge_source = live_status in ('is_live', 'post_live')
         sabr_formats_by_stream_id = {}
-
-        # A client that was only added to get muxed m3u8 formats for a live stream is requested right
-        # after the first client, so its SABR formats would claim streams before the later clients.
-        # SABR formats from different clients cannot be downloaded together, so only use its SABR formats
-        # if no other client has any.
-        other_client_has_sabr = any(
-            sd.get('serverAbrStreamingUrl') and not sd.get(STREAMING_DATA_LIVE_HLS_CLIENT)
-            for sd in traverse_obj(player_responses, (..., 'streamingData', {dict})))
 
         def is_super_resolution(f_url=None, b64_xtags=None):
             return self.parse_xtags(f_url, b64_xtags).get('sr') == '1'
@@ -3916,12 +3899,6 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
                     self.report_warning(
                         f'{video_id}: {client_name} client {proto} formats will be skipped as protobug is not installed',
                         only_once=True)
-                    return
-
-                if streaming_data.get(STREAMING_DATA_LIVE_HLS_CLIENT) and other_client_has_sabr:
-                    self.write_debug(
-                        f'{video_id}: Skipping {client_name} client {proto} formats; '
-                        'it was only added for live m3u8 formats', only_once=True)
                     return
 
                 # TODO: enable this gate upon merge
