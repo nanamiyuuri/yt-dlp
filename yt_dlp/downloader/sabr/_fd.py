@@ -140,7 +140,7 @@ class SabrFdSession:
                     'Enabled broadcast deep rewind. This feature is under development and experimental. '
                     'Unexpected behavior may occur and the integrity of the downloaded files cannot be guaranteed.')
 
-        # With deep rewind, write which formats are downloaded and whether the download starts with a deep rewind
+        # With deep rewind, write which formats are downloaded and whether deep rewind started them from segment 1
         self._fmtinfo_pending = bool(
             self.fmtinfo_filename and self._enable_broadcast_deep_rewind and self.is_broadcast and start_time_ms == 0)
 
@@ -343,53 +343,49 @@ class SabrFdSession:
     # endregion
 
     # region: format info file
-    def _download_start_segment(self, finished=False):
-        # The first segment number of the download across the video and audio formats.
-        # Until the download has finished, None while any of them has no finished segment yet.
+    def _format_start_segments(self):
+        # The first finished segment number of each downloaded video and audio format (None if it has none yet)
         start_segments = []
         for fmt in (self.video_format, self.audio_format):
             writer = fmt and self.writers.get(fmt['display_name'])
             if not writer:
                 continue
-            sequence_numbers = [
+            start_segments.append(min((
                 sequence.first_segment.sequence_number for sequence in writer.state.sequences
-                if sequence.first_segment and sequence.first_segment.sequence_number is not None]
-            if sequence_numbers:
-                start_segments.append(min(sequence_numbers))
-            elif not finished:
-                return None
-        return min(start_segments, default=None)
+                if sequence.first_segment and sequence.first_segment.sequence_number is not None), default=None))
+        return start_segments
 
-    def _fmtinfo_deep_rewind(self, finished=False):
-        # True or False once it is known whether the download starts with a deep rewind, otherwise None
-        start_segment = self._download_start_segment(finished)
-        # Deep rewind cannot download segment 0, so it starts the download from segment 1.
-        # A download that starts from segment 0 got the start of the stream without it.
-        if start_segment in (0, 1):
-            return start_segment == 1
-        if finished or self.stream.deep_rewind_gave_up:
+    def _fmtinfo_deep_rewind_from_frag_1(self, finished=False):
+        # Whether every downloaded video and audio format starts from segment 1, once it is known; otherwise None.
+        # Deep rewind cannot download segment 0, so it starts a format from segment 1,
+        # while a format that got the start of the stream without deep rewind starts from segment 0.
+        start_segments = self._format_start_segments()
+        if 0 in start_segments:
             return False
-        # Deep rewind may still download earlier segments
+        from_frag_1 = bool(start_segments) and all(start == 1 for start in start_segments)
+        if from_frag_1 or finished or self.stream.deep_rewind_gave_up:
+            return from_frag_1
+        # Deep rewind may still download segment 1 of the other formats
         return None
 
     def _update_fmtinfo(self, finished=False):
         if not self._fmtinfo_pending:
             return
-        deep_rewind = self._fmtinfo_deep_rewind(finished)
-        if deep_rewind is None:
+        deep_rewind_from_frag_1 = self._fmtinfo_deep_rewind_from_frag_1(finished)
+        if deep_rewind_from_frag_1 is None:
             return
         self._fmtinfo_pending = False
-        self._write_fmtinfo(deep_rewind)
+        self._write_fmtinfo(deep_rewind_from_frag_1)
 
     @staticmethod
     def _format_number(fmt):
         return getattr(fmt.get('format_id'), 'itag', None) if fmt else None
 
-    def _write_fmtinfo(self, deep_rewind):
+    def _write_fmtinfo(self, deep_rewind_from_frag_1):
         fmtinfo = {
             'video': self._format_number(self.video_format),
             'audio': self._format_number(self.audio_format),
-            'deep_rewind': deep_rewind,
+            'deep_rewind_from_frag_1': deep_rewind_from_frag_1,
         }
         with self.fd.break_multiline():
             self.fd.to_screen(f'[info] Writing format info to: {self.fmtinfo_filename}')

@@ -86,9 +86,9 @@ def _download(logger, filename, profile, info_dict=None, extractor_args=DEEP_REW
     original_write = SabrFdSession._write_fmtinfo
     writes = []
 
-    def record_write(session, deep_rewind):
+    def record_write(session, deep_rewind_from_frag_1):
         writes.append(_finished_ranges(session))
-        return original_write(session, deep_rewind)
+        return original_write(session, deep_rewind_from_frag_1)
 
     params = {'logger': logger, 'noprogress': True}
     if extractor_args:
@@ -126,7 +126,7 @@ class TestFmtinfoDownload:
         assert _read_fmtinfo(filename) == {
             'video': DEFAULT_VIDEO_FORMAT.itag,
             'audio': DEFAULT_AUDIO_FORMAT.itag,
-            'deep_rewind': True,
+            'deep_rewind_from_frag_1': True,
         }
         # Written once, as soon as deep rewind got segment 1 of both formats, not at the end of the download
         assert len(writes) == 1
@@ -142,7 +142,7 @@ class TestFmtinfoDownload:
                 '{\n'
                 f'    "video": {DEFAULT_VIDEO_FORMAT.itag},\n'
                 f'    "audio": {DEFAULT_AUDIO_FORMAT.itag},\n'
-                '    "deep_rewind": true\n'
+                '    "deep_rewind_from_frag_1": true\n'
                 '}\n')
 
     @mock_time
@@ -151,10 +151,12 @@ class TestFmtinfoDownload:
         writes = _download(logger, filename, _profile(
             FromSegmentZeroProfile, start_segment_number=0, advertised_min_segment=0))
 
-        assert _read_fmtinfo(filename)['deep_rewind'] is False
+        assert _read_fmtinfo(filename)['deep_rewind_from_frag_1'] is False
+        # Written as soon as a format got segment 0
         assert len(writes) == 1
+        assert any(writes[0].values())
         for ranges in writes[0].values():
-            assert ranges[0][0] == 0
+            assert not ranges or ranges[0][0] == 0
             assert _segment_count(ranges) < TOTAL_SEGMENTS
 
     @mock_time
@@ -162,7 +164,7 @@ class TestFmtinfoDownload:
         # Deep rewind gives up, so the download starts from the live edge
         writes = _download(logger, filename, _profile(ignore_rewind=True))
 
-        assert _read_fmtinfo(filename)['deep_rewind'] is False
+        assert _read_fmtinfo(filename)['deep_rewind_from_frag_1'] is False
         # Written when deep rewind gave up, not at the end of the download
         assert len(writes) == 1
         for ranges in writes[0].values():
@@ -175,7 +177,7 @@ class TestFmtinfoDownload:
             f.write('old content that is not json')
         _download(logger, filename, _profile())
 
-        assert _read_fmtinfo(filename)['deep_rewind'] is True
+        assert _read_fmtinfo(filename)['deep_rewind_from_frag_1'] is True
         assert [f for f in os.listdir(os.path.dirname(filename)) if f.endswith('.tmp')] == []
 
     @mock_time
@@ -187,7 +189,7 @@ class TestFmtinfoDownload:
         os.makedirs(os.path.dirname(temp_filename))
         _download(logger, temp_filename, _profile(), info_dict=_info_dict(temp_filename, output_filename=filename))
 
-        assert _read_fmtinfo(filename)['deep_rewind'] is True
+        assert _read_fmtinfo(filename)['deep_rewind_from_frag_1'] is True
         assert not os.path.exists(temp_filename + '.fmtinfo.json')
 
     @mock_time
@@ -224,35 +226,50 @@ def _session(video_sequences=(), audio_sequences=(), gave_up=False, audio=True):
     return session
 
 
-class TestFmtinfoDeepRewind:
+class TestFmtinfoDeepRewindFromFrag1:
     @pytest.mark.parametrize('video_sequences, audio_sequences, expected', [
         ([_sequence(1, 3)], [_sequence(1, 3)], True),
         ([_sequence(0, 3)], [_sequence(0, 3)], False),
         # the earliest sequence counts, not the first one created
         ([_sequence(20617, 20618), _sequence(1, 3)], [_sequence(20617, 20618), _sequence(1, 3)], True),
         ([_sequence(20617, 20618)], [_sequence(20617, 20618)], None),
-        # one format has no finished segment yet
+        # a format that starts from segment 0 cannot start from segment 1 later
+        ([_sequence(1, 3)], [_sequence(0, 3)], False),
+        ([_sequence(0, 3)], [], False),
+        # the audio may still be rewound to segment 1
+        ([_sequence(20617, 20618), _sequence(1, 3)], [_sequence(20617, 20618)], None),
         ([_sequence(1, 3)], [], None),
         ([], [], None),
-    ], ids=['from 1', 'from 0', 'rewound after live edge', 'live edge only', 'audio missing', 'nothing yet'])
+    ], ids=[
+        'both from 1', 'both from 0', 'rewound after live edge', 'live edge only',
+        'audio from 0', 'video from 0, audio missing', 'audio not rewound yet', 'audio missing', 'nothing yet'])
     def test_while_downloading(self, video_sequences, audio_sequences, expected):
-        assert _session(video_sequences, audio_sequences)._fmtinfo_deep_rewind() is expected
+        assert _session(video_sequences, audio_sequences)._fmtinfo_deep_rewind_from_frag_1() is expected
 
-    def test_gave_up(self):
-        session = _session([_sequence(20617, 20618)], [_sequence(20617, 20618)], gave_up=True)
-        assert session._fmtinfo_deep_rewind() is False
+    @pytest.mark.parametrize('video_sequences, audio_sequences, expected', [
+        ([_sequence(20617, 20618)], [_sequence(20617, 20618)], False),
+        ([_sequence(20617, 20618), _sequence(1, 3)], [_sequence(20617, 20618)], False),
+        ([_sequence(1, 3)], [], False),
+        ([_sequence(1, 3)], [_sequence(1, 3)], True),
+    ], ids=['live edge only', 'only video rewound', 'audio missing', 'both from 1'])
+    def test_gave_up(self, video_sequences, audio_sequences, expected):
+        session = _session(video_sequences, audio_sequences, gave_up=True)
+        assert session._fmtinfo_deep_rewind_from_frag_1() is expected
 
     @pytest.mark.parametrize('video_sequences, audio_sequences, expected', [
         ([_sequence(20617, 20700)], [_sequence(20617, 20700)], False),
-        ([_sequence(1, 50)], [], True),
+        ([_sequence(20617, 20700), _sequence(1, 50)], [_sequence(20617, 20700)], False),
+        ([_sequence(1, 50)], [], False),
         ([], [], False),
-    ], ids=['live edge only', 'audio missing', 'nothing downloaded'])
+        ([_sequence(1, 50)], [_sequence(1, 50)], True),
+    ], ids=['live edge only', 'only video rewound', 'audio missing', 'nothing downloaded', 'both from 1'])
     def test_finished(self, video_sequences, audio_sequences, expected):
-        assert _session(video_sequences, audio_sequences)._fmtinfo_deep_rewind(finished=True) is expected
+        assert _session(video_sequences, audio_sequences)._fmtinfo_deep_rewind_from_frag_1(finished=True) is expected
 
     def test_video_only(self):
+        # Only the formats being downloaded count
         session = _session([_sequence(1, 3)], audio=False)
-        assert session._fmtinfo_deep_rewind() is True
+        assert session._fmtinfo_deep_rewind_from_frag_1() is True
 
 
 class TestFmtinfoFile:
@@ -262,7 +279,8 @@ class TestFmtinfoFile:
         session.fmtinfo_filename = filename + '.fmtinfo.json'
         session.fd = mock.MagicMock()
         session._write_fmtinfo(True)
-        assert _read_fmtinfo(filename) == {'video': None, 'audio': DEFAULT_AUDIO_FORMAT.itag, 'deep_rewind': True}
+        assert _read_fmtinfo(filename) == {
+            'video': None, 'audio': DEFAULT_AUDIO_FORMAT.itag, 'deep_rewind_from_frag_1': True}
 
     @pytest.mark.parametrize('filename, info_dict, expected', [
         ('/out/v.mp4', {'_filename': '/out/v.mp4'}, '/out/v.mp4.fmtinfo.json'),
