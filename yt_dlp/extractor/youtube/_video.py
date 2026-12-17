@@ -3514,6 +3514,14 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
         # replaceable_stream_ids: claimed by a live https format that a SABR format may replace
         sabr_stream_ids, replaceable_stream_ids, deferred_live_https_fmts = set(), set(), []
 
+        # SABR formats from different clients are downloaded in separate sessions one after another,
+        # which does not work for a live stream. So for live and post-live streams, each SABR format is
+        # marked with its client (_merge_source), and the copies of the stream that later clients offer
+        # are kept (_merge_source_alternatives). YoutubeDL then selects the formats merged with it from
+        # the same client.
+        mark_sabr_merge_source = live_status in ('is_live', 'post_live')
+        sabr_formats_by_stream_id = {}
+
         # A client that was only added to get muxed m3u8 formats for a live stream is requested right
         # after the first client, so its SABR formats would claim streams before the later clients.
         # SABR formats from different clients cannot be downloaded together, so only use its SABR formats
@@ -3974,6 +3982,31 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
                     'video_id': video_id,
                     'live_status': live_status,
                 }
+                missing_pot = require_po_token and not po_token
+
+                def sabr_format_config(fmt_stream, stream_id):
+                    return {
+                        **sabr_config,
+                        'itag': stream_id[0],
+                        'xtags': fmt_stream.get('xtags'),
+                        'last_modified': fmt_stream.get('lastModified'),
+                        'target_duration_sec': fmt_stream.get('targetDurationSec'),
+                    }
+
+                def add_merge_source_alternative(fmt_stream, stream_id, is_broken):
+                    # Keep this client's copy of a stream whose SABR format was taken from an earlier client,
+                    # if the copy would have been listed
+                    fmt = sabr_formats_by_stream_id.get(stream_id)
+                    if (
+                        not fmt or is_broken or fmt['_merge_source'] == client_name
+                        or (missing_pot and 'missing_pot' not in format_types)
+                    ):
+                        return
+                    fmt.setdefault('_merge_source_alternatives', {}).setdefault(client_name, {
+                        'url': server_abr_streaming_url,
+                        '_merge_source': client_name,
+                        '_sabr_config': sabr_format_config(fmt_stream, stream_id),
+                    })
 
                 for fmt_stream in streaming_formats:
                     stream_id = get_stream_id(fmt_stream)
@@ -3996,10 +4029,12 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
                         and stream_id in replaceable_stream_ids
                         and stream_id not in sabr_stream_ids
                     ):
+                        if mark_sabr_merge_source:
+                            add_merge_source_alternative(fmt_stream, stream_id, is_broken)
                         continue
 
                     fmt = process_format_stream(
-                        fmt_stream, proto, missing_pot=require_po_token and not po_token,
+                        fmt_stream, proto, missing_pot=missing_pot,
                         super_resolution=is_super_resolution(b64_xtags=xtags), is_broken=is_broken)
                     if not fmt:
                         continue
@@ -4019,18 +4054,16 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
                         'protocol': 'sabr',
                     })
 
-                    fmt['_sabr_config'] = {
-                        **sabr_config,
-                        'itag': stream_id[0],
-                        'xtags': xtags,
-                        'last_modified': fmt_stream.get('lastModified'),
-                        'target_duration_sec': fmt_stream.get('targetDurationSec'),
-                    }
+                    fmt['_sabr_config'] = sabr_format_config(fmt_stream, stream_id)
+                    if mark_sabr_merge_source:
+                        fmt['_merge_source'] = client_name
 
                     if stream_id[0]:
                         itags[stream_id[0]].add((proto, fmt.get('language')))
                         stream_ids.append(stream_id)
                         sabr_stream_ids.add(stream_id)
+                        if mark_sabr_merge_source:
+                            sabr_formats_by_stream_id.setdefault(stream_id, fmt)
 
                     yield fmt
 

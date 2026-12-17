@@ -2314,13 +2314,17 @@ class YoutubeDL:
                 else:
                     self.to_screen(f'[info] {msg}')
 
-    def _select_formats(self, formats, selector):
-        return list(selector({
+    @staticmethod
+    def _format_selection_ctx(formats):
+        return {
             'formats': formats,
             'has_merged_format': any('none' not in (f.get('acodec'), f.get('vcodec')) for f in formats),
             'incomplete_formats': (all(f.get('vcodec') == 'none' for f in formats)  # No formats with video
                                    or all(f.get('acodec') == 'none' for f in formats)),  # OR, No formats with audio
-        }))
+        }
+
+    def _select_formats(self, formats, selector):
+        return list(selector(self._format_selection_ctx(formats)))
 
     def _default_format_spec(self, info_dict):
         prefer_best = (
@@ -2532,6 +2536,35 @@ class YoutubeDL:
 
             return new_dict
 
+        def _merge_source_ctx(ctx, source):
+            # The formats as offered by one merge source: its own formats, and its copies
+            # of formats that were taken from another source
+            formats = []
+            for fmt in ctx['formats']:
+                if fmt.get('_merge_source') == source:
+                    formats.append(fmt)
+                elif alternative := traverse_obj(fmt, ('_merge_source_alternatives', source, {dict})):
+                    formats.append({**fmt, **alternative})
+            return {**ctx, **self._format_selection_ctx(formats)}
+
+        def _same_merge_source_pairs(format_1, selector_2, ctx):
+            # A format with a merge source (e.g. a YouTube SABR format of a live stream, whose source is its client)
+            # can only be downloaded together with formats of the same source. So select the formats merged with
+            # format_1 from its source, or else from another source that also offers format_1.
+            # Returns None if format_1 has no merge source or no source has a matching format
+            sources = {fmt.get('_merge_source') for fmt in format_1.get('requested_formats', (format_1,))}
+            if len(sources) != 1 or None in sources:
+                return None
+            candidates = [(format_1, *sources)]
+            if 'requested_formats' not in format_1:
+                candidates.extend(
+                    ({**format_1, **alternative}, source)
+                    for source, alternative in (format_1.get('_merge_source_alternatives') or {}).items())
+            for candidate, source in candidates:
+                if formats_2 := list(selector_2(_merge_source_ctx(ctx, source))):
+                    return [(candidate, format_2) for format_2 in formats_2]
+            return None
+
         def _check_formats(formats):
             if self.params.get('check_formats') == 'selected':
                 yield from self._check_formats(formats)
@@ -2573,8 +2606,14 @@ class YoutubeDL:
                 selector_1, selector_2 = map(_build_selector_function, selector.selector)
 
                 def selector_function(ctx):
-                    for pair in itertools.product(selector_1(ctx), selector_2(ctx)):
-                        yield _merge(pair)
+                    formats_2 = None
+                    for format_1 in selector_1(ctx):
+                        pairs = _same_merge_source_pairs(format_1, selector_2, ctx)
+                        if pairs is None:
+                            if formats_2 is None:
+                                formats_2 = list(selector_2(ctx))
+                            pairs = [(format_1, format_2) for format_2 in formats_2]
+                        yield from map(_merge, pairs)
 
             elif selector.type == SINGLE:  # atom
                 format_spec = selector.selector or 'best'
