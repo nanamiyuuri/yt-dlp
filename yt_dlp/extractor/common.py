@@ -395,6 +395,9 @@ class InfoExtractor:
     live_status:    None (=unknown), 'is_live', 'is_upcoming', 'was_live', 'not_live',
                     or 'post_live' (was live, but VOD is not yet processed)
                     If absent, automatically set from is_live, was_live
+    live_dvr_enabled: True, False, or None (=unknown). Whether the live stream
+                    can be rewound (DVR), i.e. whether its earlier part can be
+                    downloaded while it is live
     start_time:     Time in seconds where the reproduction should start, as
                     specified in the URL.
     end_time:       Time in seconds where the reproduction should end, as

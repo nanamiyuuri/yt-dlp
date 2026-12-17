@@ -1363,6 +1363,7 @@ The available fields are:
  - `live_status` (string): One of "not_live", "is_live", "is_upcoming", "was_live", "post_live" (was live, but VOD is not yet processed)
  - `is_live` (boolean): Whether this video is a live stream or a fixed-length video
  - `was_live` (boolean): Whether this video was originally a live stream
+ - `live_dvr_enabled` (boolean): Whether the live stream can be rewound (DVR), i.e. whether its earlier part can be downloaded while it is live
  - `playable_in_embed` (string): Whether this video is allowed to play in embedded players on other sites
  - `availability` (string): Whether the video is "private", "premium_only", "subscriber_only", "needs_auth", "unlisted" or "public"
  - `media_type` (string): The type of media as classified by the site, e.g. "episode", "clip", "trailer"
