@@ -54,6 +54,40 @@ if typing.TYPE_CHECKING:
 USER_FORCE_QUIT_WINDOW_SEC = 2.0
 
 
+class SabrFmtinfoFile:
+    """<output>.fmtinfo.json of a deep rewind download from the start.
+
+    It has the video and audio formats whose start is known, and whether deep rewind started
+    all of them from segment 1. It is rewritten when the start of another format becomes known,
+    e.g. when the audio format is downloaded after the video format.
+    """
+
+    def __init__(self, fd, filename):
+        self.fd = fd
+        self.filename = filename
+        # format type ('video' or 'audio') -> (format number, whether it starts from segment 1)
+        self._formats: dict[str, tuple[int | None, bool]] = {}
+
+    def update(self, formats: dict[str, tuple[int | None, bool]]):
+        if all(self._formats.get(format_type) == value for format_type, value in formats.items()):
+            return
+        self._formats.update(formats)
+        self._write()
+
+    def _write(self):
+        fmtinfo = {
+            'video': traverse_obj(self._formats, ('video', 0)),
+            'audio': traverse_obj(self._formats, ('audio', 0)),
+            'deep_rewind_from_frag_1': all(from_frag_1 for _, from_frag_1 in self._formats.values()),
+        }
+        with self.fd.break_multiline():
+            self.fd.to_screen(f'[info] Writing format info to: {self.filename}')
+            try:
+                _write_text_atomically(self.filename, json.dumps(fmtinfo, indent=4) + '\n')
+            except OSError as e:
+                self.fd.report_warning(f'Unable to write format info: {e}')
+
+
 class SabrFdSession:
     def __init__(
         self,
@@ -75,7 +109,7 @@ class SabrFdSession:
         live_from_start: bool,
         target_duration_sec: int | None,
         live_status: str | None,
-        fmtinfo_filename: str | None = None,
+        fmtinfo: SabrFmtinfoFile | None = None,
     ):
         self.fd = fd
         self.video_id = video_id
@@ -88,8 +122,9 @@ class SabrFdSession:
         self.live_from_start = live_from_start
         self.target_duration_sec = target_duration_sec
         self.live_status = live_status
-        self.fmtinfo_filename = fmtinfo_filename
-        self._fmtinfo_pending = False
+        self.fmtinfo = fmtinfo
+        # Formats whose start is not in the format info file yet, by format type
+        self._fmtinfo_pending_formats: dict[str, dict] = {}
         self.writers: dict[str, SabrFDFormatWriter] = {}
         self.stream = None
         self._logged_dvr_message = False
@@ -141,8 +176,10 @@ class SabrFdSession:
                     'Unexpected behavior may occur and the integrity of the downloaded files cannot be guaranteed.')
 
         # With deep rewind, write which formats are downloaded and whether deep rewind started them from segment 1
-        self._fmtinfo_pending = bool(
-            self.fmtinfo_filename and self._enable_broadcast_deep_rewind and self.is_broadcast and start_time_ms == 0)
+        if self.fmtinfo and self._enable_broadcast_deep_rewind and self.is_broadcast and start_time_ms == 0:
+            self._fmtinfo_pending_formats = {
+                format_type: fmt for format_type, fmt in (('video', self.video_format), ('audio', self.audio_format))
+                if fmt}
 
         self.stream = SabrStream(
             urlopen=self.fd.ydl.urlopen,
@@ -343,56 +380,39 @@ class SabrFdSession:
     # endregion
 
     # region: format info file
-    def _format_start_segments(self):
-        # The first finished segment number of each downloaded video and audio format (None if it has none yet)
-        start_segments = []
-        for fmt in (self.video_format, self.audio_format):
-            writer = fmt and self.writers.get(fmt['display_name'])
-            if not writer:
-                continue
-            start_segments.append(min((
-                sequence.first_segment.sequence_number for sequence in writer.state.sequences
-                if sequence.first_segment and sequence.first_segment.sequence_number is not None), default=None))
-        return start_segments
+    def _format_start_segment(self, fmt):
+        # The first finished segment number of the format, or None if it has none yet
+        writer = self.writers.get(fmt['display_name'])
+        return min((
+            sequence.first_segment.sequence_number for sequence in writer.state.sequences
+            if sequence.first_segment and sequence.first_segment.sequence_number is not None), default=None)
 
-    def _fmtinfo_deep_rewind_from_frag_1(self, finished=False):
-        # Whether every downloaded video and audio format starts from segment 1, once it is known; otherwise None.
+    def _format_from_frag_1(self, fmt, finished=False):
+        # Whether deep rewind started the format from segment 1, once it is known; otherwise None.
         # Deep rewind cannot download segment 0, so it starts a format from segment 1,
         # while a format that got the start of the stream without deep rewind starts from segment 0.
-        start_segments = self._format_start_segments()
-        if 0 in start_segments:
+        start_segment = self._format_start_segment(fmt)
+        if start_segment in (0, 1):
+            return start_segment == 1
+        if finished or self.stream.deep_rewind_gave_up:
             return False
-        from_frag_1 = bool(start_segments) and all(start == 1 for start in start_segments)
-        if from_frag_1 or finished or self.stream.deep_rewind_gave_up:
-            return from_frag_1
-        # Deep rewind may still download segment 1 of the other formats
+        # Deep rewind may still download segment 1
         return None
 
     def _update_fmtinfo(self, finished=False):
-        if not self._fmtinfo_pending:
-            return
-        deep_rewind_from_frag_1 = self._fmtinfo_deep_rewind_from_frag_1(finished)
-        if deep_rewind_from_frag_1 is None:
-            return
-        self._fmtinfo_pending = False
-        self._write_fmtinfo(deep_rewind_from_frag_1)
+        known_formats = {}
+        for format_type, fmt in list(self._fmtinfo_pending_formats.items()):
+            from_frag_1 = self._format_from_frag_1(fmt, finished)
+            if from_frag_1 is None:
+                continue
+            del self._fmtinfo_pending_formats[format_type]
+            known_formats[format_type] = (self._format_number(fmt), from_frag_1)
+        if known_formats:
+            self.fmtinfo.update(known_formats)
 
     @staticmethod
     def _format_number(fmt):
         return getattr(fmt.get('format_id'), 'itag', None) if fmt else None
-
-    def _write_fmtinfo(self, deep_rewind_from_frag_1):
-        fmtinfo = {
-            'video': self._format_number(self.video_format),
-            'audio': self._format_number(self.audio_format),
-            'deep_rewind_from_frag_1': deep_rewind_from_frag_1,
-        }
-        with self.fd.break_multiline():
-            self.fd.to_screen(f'[info] Writing format info to: {self.fmtinfo_filename}')
-            try:
-                _write_text_atomically(self.fmtinfo_filename, json.dumps(fmtinfo, indent=4) + '\n')
-            except OSError as e:
-                self.fd.report_warning(f'Unable to write format info: {e}')
 
     # endregion
 
@@ -556,6 +576,9 @@ class SabrFD(SabrFDBase):
 
     def real_download(self, filename, info_dict):
         format_groups = self._group_formats_by_client(filename, info_dict)
+        fmtinfo_filename = self._fmtinfo_filename(filename, info_dict)
+        # Shared by the sessions, so that formats downloaded one after another end up in the same file
+        fmtinfo = fmtinfo_filename and SabrFmtinfoFile(self, fmtinfo_filename)
 
         is_test = self.params.get('test', False)
         resume = self.params.get('continuedl', True)
@@ -585,7 +608,7 @@ class SabrFD(SabrFDBase):
                 live_from_start=format_group['live_from_start'],
                 target_duration_sec=format_group.get('target_duration_sec', None),
                 live_status=format_group.get('live_status'),
-                fmtinfo_filename=self._fmtinfo_filename(filename, info_dict))
+                fmtinfo=fmtinfo)
             session.run()
         return True
 
