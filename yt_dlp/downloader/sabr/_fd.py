@@ -2,8 +2,11 @@ from __future__ import annotations
 import collections
 import contextlib
 import itertools
+import json
 import math
+import os
 import signal
+import tempfile
 import time
 import typing
 from yt_dlp.globals import IN_CLI
@@ -72,6 +75,7 @@ class SabrFdSession:
         live_from_start: bool,
         target_duration_sec: int | None,
         live_status: str | None,
+        fmtinfo_filename: str | None = None,
     ):
         self.fd = fd
         self.video_id = video_id
@@ -84,6 +88,8 @@ class SabrFdSession:
         self.live_from_start = live_from_start
         self.target_duration_sec = target_duration_sec
         self.live_status = live_status
+        self.fmtinfo_filename = fmtinfo_filename
+        self._fmtinfo_pending = False
         self.writers: dict[str, SabrFDFormatWriter] = {}
         self.stream = None
         self._logged_dvr_message = False
@@ -133,6 +139,10 @@ class SabrFdSession:
                 self.fd.report_warning(
                     'Enabled broadcast deep rewind. This feature is under development and experimental. '
                     'Unexpected behavior may occur and the integrity of the downloaded files cannot be guaranteed.')
+
+        # With deep rewind, write which formats are downloaded and whether the download starts with a deep rewind
+        self._fmtinfo_pending = bool(
+            self.fmtinfo_filename and self._enable_broadcast_deep_rewind and self.is_broadcast and start_time_ms == 0)
 
         self.stream = SabrStream(
             urlopen=self.fd.ydl.urlopen,
@@ -287,6 +297,7 @@ class SabrFdSession:
                     part.format_id, consumed_ranges=consumed_ranges,
                     has_init_segment=resume_state.init_sequence)
                 self.fd.to_screen(f'[download] Resuming download for format {part.format_selector.display_name}')
+            self._update_fmtinfo()
 
         elif isinstance(part, MediaSegmentInitSabrPart):
             writer = self.writers.get(part.format_selector.display_name)
@@ -302,6 +313,7 @@ class SabrFdSession:
                 self.fd.report_warning(f'Unknown end format selector: {part.format_selector}')
                 return
             writer.end_segment(part)
+            self._update_fmtinfo()
 
         elif isinstance(part, BroadcastStateSabrPart):
             if not part.full_stream_available:
@@ -330,6 +342,64 @@ class SabrFdSession:
 
     # endregion
 
+    # region: format info file
+    def _download_start_segment(self, finished=False):
+        # The first segment number of the download across the video and audio formats.
+        # Until the download has finished, None while any of them has no finished segment yet.
+        start_segments = []
+        for fmt in (self.video_format, self.audio_format):
+            writer = fmt and self.writers.get(fmt['display_name'])
+            if not writer:
+                continue
+            sequence_numbers = [
+                sequence.first_segment.sequence_number for sequence in writer.state.sequences
+                if sequence.first_segment and sequence.first_segment.sequence_number is not None]
+            if sequence_numbers:
+                start_segments.append(min(sequence_numbers))
+            elif not finished:
+                return None
+        return min(start_segments, default=None)
+
+    def _fmtinfo_deep_rewind(self, finished=False):
+        # True or False once it is known whether the download starts with a deep rewind, otherwise None
+        start_segment = self._download_start_segment(finished)
+        # Deep rewind cannot download segment 0, so it starts the download from segment 1.
+        # A download that starts from segment 0 got the start of the stream without it.
+        if start_segment in (0, 1):
+            return start_segment == 1
+        if finished or self.stream.deep_rewind_gave_up:
+            return False
+        # Deep rewind may still download earlier segments
+        return None
+
+    def _update_fmtinfo(self, finished=False):
+        if not self._fmtinfo_pending:
+            return
+        deep_rewind = self._fmtinfo_deep_rewind(finished)
+        if deep_rewind is None:
+            return
+        self._fmtinfo_pending = False
+        self._write_fmtinfo(deep_rewind)
+
+    @staticmethod
+    def _format_number(fmt):
+        return getattr(fmt.get('format_id'), 'itag', None) if fmt else None
+
+    def _write_fmtinfo(self, deep_rewind):
+        fmtinfo = {
+            'video': self._format_number(self.video_format),
+            'audio': self._format_number(self.audio_format),
+            'deep_rewind': deep_rewind,
+        }
+        with self.fd.break_multiline():
+            self.fd.to_screen(f'[info] Writing format info to: {self.fmtinfo_filename}')
+            try:
+                _write_text_atomically(self.fmtinfo_filename, json.dumps(fmtinfo, indent=4) + '\n')
+            except OSError as e:
+                self.fd.report_warning(f'Unable to write format info: {e}')
+
+    # endregion
+
     # region: finalization
     def _count_writer_segments(self, writer):
         return sum(
@@ -338,6 +408,9 @@ class SabrFdSession:
             for sequence in writer.state.sequences)
 
     def _finish_formats(self):
+        # Before the writers merge their sequences, while their state still has the first segments
+        self._update_fmtinfo(finished=True)
+
         # Live and Post-Live formats should have the same segment count.
         # If there is a mismatch, likely one format is missing segments.
         # This usually only happens on resuming a livestream download, such as:
@@ -475,6 +548,16 @@ class SabrFD(SabrFDBase):
             f'Select at most one video and one audio format, both from the same client; '
             f'to restrict extraction to one client, use --extractor-args "youtube:player_client=CLIENT"')
 
+    @staticmethod
+    def _fmtinfo_filename(filename, info_dict):
+        if filename == '-':
+            return None
+        # The downloader is given the path in the temporary folder (--paths temp:);
+        # the format info file goes next to the final output file instead.
+        if output_filename := info_dict.get('_filename'):
+            filename = os.path.join(os.path.dirname(output_filename), os.path.basename(filename))
+        return f'{filename}.fmtinfo.json'
+
     def real_download(self, filename, info_dict):
         format_groups = self._group_formats_by_client(filename, info_dict)
 
@@ -505,7 +588,8 @@ class SabrFD(SabrFDBase):
                 client_info=format_group['client_info'],
                 live_from_start=format_group['live_from_start'],
                 target_duration_sec=format_group.get('target_duration_sec', None),
-                live_status=format_group.get('live_status'))
+                live_status=format_group.get('live_status'),
+                fmtinfo_filename=self._fmtinfo_filename(filename, info_dict))
             session.run()
         return True
 
@@ -635,6 +719,23 @@ class SabrFD(SabrFDBase):
             yield
         finally:
             self._prepare_multiline_status(lines)
+
+
+def _write_text_atomically(filename, text):
+    # Write to a temporary file and replace the target with it, so that readers never see a partial file
+    dirname = os.path.dirname(filename)
+    if dirname:
+        os.makedirs(dirname, exist_ok=True)
+    tf = tempfile.NamedTemporaryFile(
+        'w', encoding='utf-8', dir=dirname or '.', prefix=f'{os.path.basename(filename)}.', suffix='.tmp', delete=False)
+    try:
+        with tf:
+            tf.write(text)
+        os.replace(tf.name, filename)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.remove(tf.name)
+        raise
 
 
 def format_type(f):
