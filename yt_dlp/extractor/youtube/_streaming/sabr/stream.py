@@ -299,6 +299,9 @@ class SabrStream:
         self._deep_rewind_chain_ends: dict[str, int | None] = {}
         # Consecutive rewind requests that did not return any older segments
         self._deep_rewind_stalled_requests = 0
+        # First segment downloaded of each format: (sequence number, start time ms).
+        # Deep rewind goes back to it if the download did not start from the requested start time (e.g. from the live edge).
+        self._deep_rewind_origins: dict[str, tuple[int, int]] = {}
         # Whether the last request sent included deep rewind buffered ranges
         self._last_request_had_rewind = False
         self._next_request_wait_sec = 0
@@ -886,8 +889,17 @@ class SabrStream:
                 self._mark_formats_seeking_for_rewind()
             return
 
-        # Note: start_time_ms is only 0 when downloading from the start (--live-from-start or post-live)
-        rewind_time_ms = max(0, self.processor.start_time_ms, max_seekable_time_ms - DEFAULT_MAX_REWIND_TIME_MS)
+        # Rewind to the requested start time: 0 when downloading from the start (--live-from-start or post-live).
+        # If the download started later than that (e.g. from the live edge), rewind only to where it started,
+        # to download the parts of the stream skipped since then (e.g. after falling behind the DVR window).
+        self._pin_deep_rewind_origins()
+        origin_time_ms = min((time_ms for _, time_ms in self._deep_rewind_origins.values()), default=None)
+        start_time_ms = self.processor.start_time_ms
+        if origin_time_ms is not None and origin_time_ms < start_time_ms:
+            start_time_ms = origin_time_ms
+        rewind_time_ms = max(0, start_time_ms, max_seekable_time_ms - DEFAULT_MAX_REWIND_TIME_MS)
+        # Whether to rewind each format to the first segment downloaded of it, rather than by time
+        rewind_to_origin = rewind_time_ms == origin_time_ms and rewind_time_ms < self.processor.start_time_ms
         if rewind_time_ms >= self.processor.player_time_ms:
             self.logger.trace(
                 f'skipping deep rewind: player_time_ms={self.processor.player_time_ms} is before rewind_time_ms={rewind_time_ms}')
@@ -900,19 +912,28 @@ class SabrStream:
         rewind_chain_ends: dict[str, int | None] = {}
         rewind_complete = True
         for izf in self._active_initialized_formats():
-            # Find last consumed range in cr chain at rewind_time_ms
-            rewind_cr = find_consumed_range_by_time(
-                # When rewinding to 0, we cannot get segment 0, so it is expected there will not be a consumed range there.
-                time_ms=rewind_time_ms + segment_duration_ms,
-                consumed_ranges=izf.consumed_ranges,
-                tolerance_ms=tolerance_ms)
+            if rewind_to_origin:
+                # Last consumed range in the cr chain from the first segment downloaded
+                origin = self._deep_rewind_origins.get(str(izf.format_id))
+                chain = find_consumed_range_chain(origin[0], izf.consumed_ranges) if origin else []
+                if not chain:
+                    # Nothing of this format has been downloaded yet, so there is nothing to rewind to
+                    continue
+                rewind_cr = chain[-1]
+            else:
+                # Find last consumed range in cr chain at rewind_time_ms
+                rewind_cr = find_consumed_range_by_time(
+                    # When rewinding to 0, we cannot get segment 0, so it is expected there will not be a consumed range there.
+                    time_ms=rewind_time_ms + segment_duration_ms,
+                    consumed_ranges=izf.consumed_ranges,
+                    tolerance_ms=tolerance_ms)
 
-            # If cannot find by time, try by the estimated segment:
-            # TODO(deep-rewind): maybe use a bigger tolerance when trying to rewind as the estimate could be quite far off
-            if not rewind_cr:
-                chains = find_consumed_range_chain(estimated_rewind_segment + 1, izf.consumed_ranges)
-                if chains:
-                    rewind_cr = chains[-1]
+                # If cannot find by time, try by the estimated segment:
+                # TODO(deep-rewind): maybe use a bigger tolerance when trying to rewind as the estimate could be quite far off
+                if not rewind_cr:
+                    chains = find_consumed_range_chain(estimated_rewind_segment + 1, izf.consumed_ranges)
+                    if chains:
+                        rewind_cr = chains[-1]
 
             # Rewinding is done for this format once the chain from the rewind point
             # reaches the chain at the current player time (both resolve to the same last range).
@@ -957,7 +978,8 @@ class SabrStream:
         if self._deep_rewind_stalled_requests >= DEFAULT_DEEP_REWIND_MAX_STALLED_REQUESTS:
             self.logger.warning(
                 f'Deep rewind stopped: YouTube did not return any older segments in the last '
-                f'{DEFAULT_DEEP_REWIND_MAX_STALLED_REQUESTS} requests. The earlier part of the stream will be missing; '
+                f'{DEFAULT_DEEP_REWIND_MAX_STALLED_REQUESTS} requests. '
+                f'The {"skipped parts" if rewind_to_origin else "earlier part"} of the stream will be missing; '
                 f'run the same command again later to retry.')
             self._deep_rewind_state = DeepRewindState.GAVE_UP
             # The next segment received may not continue from the last rewound one
@@ -967,7 +989,12 @@ class SabrStream:
         if self._deep_rewind_state is DeepRewindState.IDLE:
             self._deep_rewind_state = DeepRewindState.ACTIVE
             self._deep_rewind_stalled_requests = 0
-            self.logger.info(f'Deep rewind: requesting segments from {self._rewind_point_str(rewind_time_ms)}')
+            if rewind_to_origin:
+                self.logger.info(
+                    f'Deep rewind: requesting the parts of the stream skipped since the download started '
+                    f'({self._rewind_point_str(rewind_time_ms)})')
+            else:
+                self.logger.info(f'Deep rewind: requesting segments from {self._rewind_point_str(rewind_time_ms)}')
 
         # Store injected ranges for the next request
         self._injected_consumed_ranges.extend(injected_ranges)
@@ -978,6 +1005,15 @@ class SabrStream:
         if progressed:
             # Older segments are still coming, so there is no need to wait for the live edge between requests
             self._next_request_wait_sec = 0
+
+    def _pin_deep_rewind_origins(self):
+        # Pinned when a format's first segments arrive, so older segments fetched later cannot move it back
+        for izf in self._active_initialized_formats():
+            key = str(izf.format_id)
+            if key in self._deep_rewind_origins or not izf.consumed_ranges:
+                continue
+            first_cr = min(izf.consumed_ranges, key=lambda cr: cr.start_sequence_number)
+            self._deep_rewind_origins[key] = (first_cr.start_sequence_number, first_cr.start_time_ms)
 
     @staticmethod
     def _rewind_point_str(rewind_time_ms: int) -> str:

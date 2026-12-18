@@ -4,7 +4,8 @@ import time
 
 from yt_dlp.extractor.youtube._proto.videostreaming import FormatId, VideoPlaybackAbrRequest
 from yt_dlp.extractor.youtube._streaming.sabr.models import ConsumedRange, InitializedFormat
-from yt_dlp.extractor.youtube._streaming.sabr.part import MediaSegmentEndSabrPart
+from yt_dlp.extractor.youtube._streaming.sabr.part import FormatInitializedSabrPart, MediaSegmentEndSabrPart
+from yt_dlp.extractor.youtube._streaming.sabr.processor import JS_MAX_SAFE_INTEGER
 from yt_dlp.extractor.youtube._streaming.sabr.stream import (
     DEFAULT_DEEP_REWIND_MAX_STALLED_REQUESTS,
     DEFAULT_MAX_REWIND_TIME_MS,
@@ -114,6 +115,50 @@ class DeepRewindLiveAVProfile(LiveAVProfile):
             if start_ms - self.segment_target_duration_ms <= player_time_ms <= start_ms + self.segment_target_duration_ms:
                 return sequence_number
         return None
+
+
+class FallBehindLiveAVProfile(DeepRewindLiveAVProfile):
+    """
+    DVR disabled: only the live head is advertised, so a download that falls behind it is moved forward.
+
+    Options, in addition to DeepRewindLiveAVProfile:
+    - fall_behind_at_request: request number at which the download pauses for fall_behind_sec seconds.
+    """
+
+    def advertised_min_segment(self):
+        return self.live_head_segment()
+
+    def get_parts(self, vpabr, url, request_number):
+        if request_number == self.options.get('fall_behind_at_request'):
+            time.sleep(self.options['fall_behind_sec'])
+        return super().get_parts(vpabr, url, request_number)
+
+
+class OlderSegmentLiveAVProfile(FallBehindLiveAVProfile):
+    """
+    Answers the first deep rewind request of each format with an older segment than asked for.
+
+    Options, in addition to FallBehindLiveAVProfile:
+    - older_segment: the segment sent instead.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._sent_older_segment = set()
+
+    def generate_media_segments(self, buffered_segments, player_time_ms, start_header_id, format_id):
+        if (
+            format_id is not None and str(format_id) not in self._sent_older_segment
+            and self.rewind_after_segment(format_id) is not None
+        ):
+            self._sent_older_segment.add(str(format_id))
+            self._forced_segment = self.options['older_segment']
+            try:
+                return LiveAVProfile.generate_media_segments(
+                    self, buffered_segments, player_time_ms, start_header_id, format_id)
+            finally:
+                self._forced_segment = None
+        return super().generate_media_segments(buffered_segments, player_time_ms, start_header_id, format_id)
 
 
 def received_segments(parts, selector):
@@ -282,6 +327,135 @@ class TestDeepRewind:
             br.start_segment_index is not None
             for request in rh.request_history
             for br in request.vpabr.buffered_ranges)
+
+
+class TestDeepRewindFromLiveEdge:
+    """Without --live-from-start: deep rewind downloads the parts skipped after the download started"""
+
+    TOTAL_SEGMENTS = 30
+
+    def _download(
+            self, logger, client_info, enable_broadcast_deep_rewind=True, resume_consumed_ranges=None,
+            profile_class=FallBehindLiveAVProfile, **options):
+        profile = profile_class({
+            'total_segments': self.TOTAL_SEGMENTS,
+            'segment_target_duration_ms': SEGMENT_TARGET_DURATION_MS,
+            'dvr_segments': 6,
+            **options,
+        })
+        sabr_stream, rh, (audio_selector, video_selector) = setup_sabr_stream_av(
+            sabr_response_processor=profile,
+            client_info=client_info,
+            logger=logger,
+            url=VALID_LIVE_URL,
+            broadcast_segment_target_duration_sec=SEGMENT_TARGET_DURATION_MS // 1000,
+            # As the downloader does without --live-from-start
+            start_time_ms=JS_MAX_SAFE_INTEGER,
+            enable_broadcast_deep_rewind=enable_broadcast_deep_rewind,
+        )
+        parts = []
+        for part in sabr_stream:
+            if resume_consumed_ranges and isinstance(part, FormatInitializedSabrPart):
+                sabr_stream.resume_format(
+                    part.format_id, has_init_segment=True,
+                    consumed_ranges=[ConsumedRange(**vars(cr)) for cr in resume_consumed_ranges])
+            parts.append(part)
+        return sabr_stream, rh, received_segments(parts, audio_selector), received_segments(parts, video_selector)
+
+    @staticmethod
+    def rewind_requests(rh):
+        return [
+            request for request in rh.request_history
+            if any(br.start_segment_index is None for br in request.vpabr.buffered_ranges)]
+
+    @mock_time
+    def test_fills_skipped_part(self, logger, client_info):
+        # The download joins at segment 8, then pauses long enough for YouTube to move it forward to segment 17
+        sabr_stream, rh, audio, video = self._download(
+            logger, client_info, fall_behind_at_request=5, fall_behind_sec=10)
+
+        # Everything from where the download started, but nothing from before it
+        expected = list(range(8, self.TOTAL_SEGMENTS + 1))
+        assert audio == expected
+        assert video == expected
+
+        assert [msg for msg in warning_messages(logger) if msg.startswith('Skipping part of the stream')] == [(
+            'Skipping part of the stream from 19s to 30s (10s): YouTube no longer offers it, '
+            'usually because the download fell behind the DVR window. Deep rewind will try to download it.')]
+        assert info_messages(logger) == [
+            'Deep rewind: requesting the parts of the stream skipped since the download started (14s into the stream)',
+            'Deep rewind finished: the download is now continuous from 14s into the stream',
+        ]
+        assert sabr_stream._deep_rewind_state is DeepRewindState.IDLE
+        # Each rewind request asks for the segment after the end of the part downloaded before the skip
+        assert {
+            br.end_segment_index
+            for request in self.rewind_requests(rh)[:1]
+            for br in request.vpabr.buffered_ranges if br.start_segment_index is None} == {10}
+
+    @mock_time
+    def test_older_segment_does_not_move_rewind_point(self, logger, client_info):
+        # YouTube answers the first rewind request with segment 5, from before the download started.
+        # Deep rewind must not then go after segments 6-7 (or anything else before segment 8).
+        _, _, audio, video = self._download(
+            logger, client_info, profile_class=OlderSegmentLiveAVProfile, older_segment=5,
+            fall_behind_at_request=5, fall_behind_sec=10)
+
+        expected = [5, *range(8, self.TOTAL_SEGMENTS + 1)]
+        assert audio == expected
+        assert video == expected
+        assert info_messages(logger)[-1] == 'Deep rewind finished: the download is now continuous from 14s into the stream'
+
+    @mock_time
+    def test_skipped_part_missing_without_deep_rewind(self, logger, client_info):
+        _, rh, audio, video = self._download(
+            logger, client_info, enable_broadcast_deep_rewind=False, fall_behind_at_request=5, fall_behind_sec=10)
+
+        expected = [8, 9, 10, *range(17, self.TOTAL_SEGMENTS + 1)]
+        assert audio == expected
+        assert video == expected
+        assert [msg for msg in warning_messages(logger) if msg.startswith('Skipping part of the stream')] == [(
+            'Skipping part of the stream from 19s to 30s (10s): YouTube no longer offers it, '
+            'usually because the download fell behind the DVR window. This part will be missing from the download.')]
+        assert not self.rewind_requests(rh)
+
+    @mock_time
+    def test_nothing_skipped(self, logger, client_info):
+        # The download keeps up with the live edge: nothing to rewind
+        _, rh, audio, video = self._download(logger, client_info)
+
+        expected = list(range(8, self.TOTAL_SEGMENTS + 1))
+        assert audio == expected
+        assert video == expected
+        assert not any('Deep rewind' in msg for msg in info_messages(logger))
+        assert not self.rewind_requests(rh)
+
+    @mock_time
+    def test_resume_fills_part_since_last_run(self, logger, client_info):
+        # An earlier run downloaded segments 2-4; this run joins at the live edge (segment 8)
+        resumed = ConsumedRange(start_sequence_number=2, end_sequence_number=4, start_time_ms=2000, duration_ms=6000)
+        _, _, audio, video = self._download(logger, client_info, resume_consumed_ranges=[resumed])
+
+        # Segments 5-7 are fetched, segment 1 (before the earlier run started) is not
+        expected = list(range(5, self.TOTAL_SEGMENTS + 1))
+        assert audio == expected
+        assert video == expected
+        assert info_messages(logger)[0] == (
+            'Deep rewind: requesting the parts of the stream skipped since the download started (2s into the stream)')
+
+    @mock_time
+    def test_server_refuses_rewind(self, logger, client_info):
+        sabr_stream, _, audio, video = self._download(
+            logger, client_info, fall_behind_at_request=5, fall_behind_sec=10, ignore_rewind=True)
+
+        expected = [8, 9, 10, *range(17, self.TOTAL_SEGMENTS + 1)]
+        assert audio == expected
+        assert video == expected
+        assert sabr_stream._deep_rewind_state is DeepRewindState.GAVE_UP
+        assert (
+            f'Deep rewind stopped: YouTube did not return any older segments in the last '
+            f'{DEFAULT_DEEP_REWIND_MAX_STALLED_REQUESTS} requests. The skipped parts of the stream will be missing; '
+            f'run the same command again later to retry.') in warning_messages(logger)
 
 
 class TestBroadcastSkipWarning:

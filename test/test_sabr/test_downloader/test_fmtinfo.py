@@ -227,6 +227,19 @@ class TestFmtinfoDownload:
         assert writes == []
         assert not os.path.exists(filename + '.fmtinfo.json')
 
+    @mock_time
+    def test_deep_rewind_messages_without_live_from_start(self, logger, filename):
+        _download(logger, filename, _profile(), info_dict=_info_dict(filename, is_from_start=False))
+
+        messages = [call.args[0] for method in (logger.debug, logger.info, logger.warning) for call in method.call_args_list]
+        assert any(msg.endswith('Enabled broadcast deep rewind. This feature is under development and experimental. '
+                                'Unexpected behavior may occur and the integrity of the downloaded files cannot be guaranteed.')
+                   for msg in messages)
+        assert (
+            '[download] Deep rewind will download any part of the stream skipped after the download starts; '
+            'pass --live-from-start to download the stream from the beginning') in messages
+        assert not any('has no effect' in msg for msg in messages)
+
 
 def _sequence(first, last):
     def segment(number):

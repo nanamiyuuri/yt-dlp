@@ -167,13 +167,13 @@ class SabrFdSession:
             start_time_ms = JS_MAX_SAFE_INTEGER
 
         if self._enable_broadcast_deep_rewind and self.is_broadcast:
+            self.fd.report_warning(
+                'Enabled broadcast deep rewind. This feature is under development and experimental. '
+                'Unexpected behavior may occur and the integrity of the downloaded files cannot be guaranteed.')
             if start_time_ms != 0:
-                self.fd.report_warning(
-                    'Broadcast deep rewind has no effect unless downloading from the start; pass --live-from-start')
-            else:
-                self.fd.report_warning(
-                    'Enabled broadcast deep rewind. This feature is under development and experimental. '
-                    'Unexpected behavior may occur and the integrity of the downloaded files cannot be guaranteed.')
+                self.fd.to_screen(
+                    '[download] Deep rewind will download any part of the stream skipped after the download starts; '
+                    'pass --live-from-start to download the stream from the beginning')
 
         # With deep rewind, write which formats are downloaded and whether deep rewind started them from segment 1
         if self.fmtinfo and self._enable_broadcast_deep_rewind and self.is_broadcast and start_time_ms == 0:
