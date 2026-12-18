@@ -270,7 +270,7 @@ class TestExtraLiveClient:
     def test_selected_formats_download_together(self, monkeypatch, authenticated, clients, extra_client, client_itags):
         ie = YoutubeIE(FakeYDL({
             'live_from_start': True,
-            'extractor_args': {'youtube': {'player_skip': ['configs', 'js']}},
+            'extractor_args': {'youtube': {'player_skip': ['configs', 'js'], 'formats': ['sabr_live']}},
         }))
         monkeypatch.setattr(YoutubeIE, 'is_authenticated', property(lambda self: authenticated))
         ie._jsc_director = types.SimpleNamespace(providers={'test': types.SimpleNamespace(is_available=lambda: True)})

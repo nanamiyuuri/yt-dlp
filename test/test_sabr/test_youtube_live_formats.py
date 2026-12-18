@@ -78,8 +78,10 @@ def make_player_response(client, *, https=True, sabr=True, itags=('299', '140'),
     }
 
 
-def extract_formats(player_responses, live_status='is_live', live_from_start=True, format_types=None, **kwargs):
+def extract_formats(
+        player_responses, live_status='is_live', live_from_start=True, format_types=None, sabr_live=True, **kwargs):
     params = {'live_from_start': live_from_start}
+    format_types = [*(format_types or []), *(['sabr_live'] if sabr_live else [])]
     if format_types:
         params['extractor_args'] = {'youtube': {'formats': format_types}}
     ie = YoutubeIE(FakeYDL(params))
@@ -340,3 +342,70 @@ class TestAudioTracks:
             assert list(fmt['_merge_source_alternatives']) == ['web']
             # The copy is of the same audio track
             assert fmt['_merge_source_alternatives']['web']['_sabr_config']['xtags'] == make_xtags(lang)
+
+
+class TestSabrLiveGate:
+    # SABR formats of live and post-live streams are only listed with formats=sabr_live
+
+    def test_live_from_start_uses_https(self):
+        formats = extract_formats([make_player_response('tv')], sabr_live=False)
+        assert summarize(formats) == [
+            ('140', 'https', True),
+            ('299', 'https', True),
+        ]
+
+    def test_live_from_start_https_kept_over_later_sabr_client(self):
+        formats = extract_formats([
+            make_player_response('tv_samsung', sabr=False),
+            make_player_response('web', https=False),
+        ], sabr_live=False)
+        assert summarize(formats) == [
+            ('140', 'https', True),
+            ('299', 'https', True),
+        ]
+        assert all(f['_client'] == 'tv_samsung' for f in formats)
+
+    def test_live_without_live_from_start(self):
+        # The live https formats cannot be downloaded from the current time either,
+        # so only the m3u8 formats (not part of this test) remain
+        formats = extract_formats([make_player_response('tv')], live_from_start=False, sabr_live=False)
+        assert formats == []
+
+    def test_post_live(self):
+        formats = extract_formats(
+            [make_player_response('tv')], live_status='post_live', live_from_start=False, sabr_live=False)
+        assert summarize(formats) == [
+            ('140', 'https', True),
+            ('299', 'https', True),
+        ]
+
+    def test_duplicate_formats(self):
+        formats = extract_formats([make_player_response('tv')], format_types=['duplicate'], sabr_live=False)
+        assert summarize(formats) == [
+            ('140', 'https', True),
+            ('299', 'https', True),
+        ]
+
+    @pytest.mark.parametrize('live_status', ['not_live', 'was_live'])
+    def test_not_live_unaffected(self, live_status):
+        formats = extract_formats(
+            [make_player_response('web', https=False, live=False)],
+            live_status=live_status, live_from_start=False, sabr_live=False)
+        assert summarize(formats) == [
+            ('140', 'sabr', False),
+            ('299', 'sabr', False),
+        ]
+
+    @pytest.mark.parametrize('live_status', ['is_live', 'post_live'])
+    def test_debug_message(self, monkeypatch, live_status):
+        messages = []
+        monkeypatch.setattr(YoutubeIE, 'write_debug', lambda self, msg, *args, **kwargs: messages.append(msg))
+        extract_formats([make_player_response('tv')], live_status=live_status, sabr_live=False)
+        stream = 'live' if live_status == 'is_live' else 'post-live'
+        assert messages == [(
+            f'{VIDEO_ID}: Skipping sabr formats of this {stream} stream; '
+            'pass --extractor-args "youtube:formats=sabr_live" to include them')]
+
+        messages.clear()
+        extract_formats([make_player_response('tv')], live_status=live_status)
+        assert not any('Skipping sabr formats' in msg for msg in messages)

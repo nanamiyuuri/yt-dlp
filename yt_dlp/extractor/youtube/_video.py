@@ -3544,7 +3544,7 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
             self._downloader.deprecated_feature('[youtube] include_duplicate_formats extractor argument is deprecated. '
                                                 'Use formats=duplicate extractor argument instead')
 
-        # For live streams downloaded from the start and for post-live streams, a SABR format replaces
+        # With formats=sabr_live, for live streams downloaded from the start and for post-live streams, a SABR format replaces
         # the matching https format (which would be downloaded as DASH fragments). The SABR downloader
         # fetches audio and video in one session, so one of them cannot silently stop while the other
         # continues, and it can resume and deep rewind. https formats without a SABR equivalent are kept.
@@ -3951,8 +3951,11 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
                         only_once=True)
                     return
 
-                # TODO: enable this gate upon merge
-                if False and 'sabr_live' not in self._configuration_arg('formats') and live_status in ('is_live', 'post_live'):
+                # SABR formats of live and post-live streams are experimental, so they are opt-in
+                if 'sabr_live' not in self._configuration_arg('formats') and live_status in ('is_live', 'post_live'):
+                    self.write_debug(
+                        f'{video_id}: Skipping {proto} formats of this {"live" if live_status == "is_live" else "post-live"} stream; '
+                        'pass --extractor-args "youtube:formats=sabr_live" to include them', only_once=True)
                     return
 
                 # web_creator client sometimes serves the url on c.youtube.com - SABR downloader only support googlevideo.com.
