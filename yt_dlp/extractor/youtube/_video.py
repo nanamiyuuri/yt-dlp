@@ -4695,7 +4695,7 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
             'tags': keywords,
             'playable_in_embed': get_first(playability_statuses, 'playableInEmbed'),
             'live_status': live_status,
-            # YouTube stops sending this once the stream has ended
+            # Once the stream has ended, YouTube may or may not still send this
             'live_dvr_enabled': get_first(video_details, 'isLiveDvrEnabled', expected_type=bool),
             'media_type': (
                 'livestream' if get_first(video_details, 'isLiveContent')
