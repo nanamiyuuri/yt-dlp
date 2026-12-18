@@ -1988,6 +1988,19 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
         formats = [f for f in formats if f.get('is_from_start') and f.get('protocol') != 'sabr']
         adaptive_last_seq_cache = {}
 
+        # Stop this many seconds after the latest fragment when the download started.
+        # The SABR downloader reads the same extractor arg.
+        live_end = None
+        live_extra_secs_arg = self._configuration_arg('live_from_start_extra_secs', [None])[0] if is_live else None
+        if live_extra_secs_arg is not None:
+            live_extra_secs = float_or_none(live_extra_secs_arg)
+            if live_extra_secs is None or not math.isfinite(live_extra_secs) or live_extra_secs < 0:
+                self.report_warning(
+                    f'Ignoring live_from_start_extra_secs={live_extra_secs_arg}: expected a number of seconds of 0 or more')
+            else:
+                # Shared by the formats, so that they all end at the same fragment
+                live_end = {'extra_secs': live_extra_secs}
+
         def refetch_manifest(itag, client_name, delay):
             nonlocal formats, start_time, is_live
             if time.time() <= start_time + delay:
@@ -2040,6 +2053,7 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
                 f.get('url') if not is_live else None,
                 f.get('target_duration'),
                 adaptive_last_seq_cache,
+                live_end=live_end,
             )
             if is_live:
                 f['fragments'] = gen
@@ -2049,7 +2063,31 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
                 f['protocol'] = 'http_dash_segments'
                 del f['is_from_start']
 
-    def _live_adaptive_fragments(self, video_id, itag, client_name, live_start_time, url_feed, base_url, fragment_duration, last_seq_cache, ctx):
+    def _live_from_start_end_seq(self, video_id, live_end, ctx, head_seq, fragment_duration):
+        """Last fragment to download for live_from_start_extra_secs, or None for no limit"""
+        if 'end_seq' not in live_end:
+            # The latest fragment when the download first started is kept in the .ytdl file, for resuming
+            start_head = int_or_none(traverse_obj(ctx, ('extra_state', 'youtube_live_start_head_seq')))
+            restored = start_head is not None
+            if not restored:
+                start_head = head_seq
+            if not fragment_duration:
+                self.report_warning(
+                    'Ignoring live_from_start_extra_secs: the fragment length of this stream is unknown')
+                live_end.update(start_head=None, end_seq=None)
+            else:
+                live_end.update(
+                    start_head=start_head,
+                    end_seq=start_head + math.ceil(live_end['extra_secs'] / fragment_duration))
+                self.to_screen(
+                    f'{video_id}: Downloading until fragment {live_end["end_seq"]}: '
+                    f'{live_end["extra_secs"]:g} seconds after fragment {start_head}, the latest when the download '
+                    f'{"first started" if restored else "started"}')
+        if live_end['start_head'] is not None:
+            ctx.setdefault('extra_state', {})['youtube_live_start_head_seq'] = live_end['start_head']
+        return live_end['end_seq']
+
+    def _live_adaptive_fragments(self, video_id, itag, client_name, live_start_time, url_feed, base_url, fragment_duration, last_seq_cache, ctx, live_end=None):
         FETCH_SPAN, MAX_DURATION = 5, 432000
 
         begin_index = 0
@@ -2108,6 +2146,10 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
                 no_fragment_score += 2
                 continue
 
+            end_seq = None
+            if live_end is not None:
+                end_seq = self._live_from_start_end_seq(video_id, live_end, ctx, last_seq, fragment_duration)
+
             if known_idx > last_seq:
                 no_fragment_score += 5
                 if should_iterate:
@@ -2121,6 +2163,8 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
                 known_idx = last_seq + begin_index
             if lack_early_segments:
                 known_idx = max(known_idx, last_seq - int(MAX_DURATION // fragment_duration))
+            if end_seq is not None:
+                last_seq = min(last_seq, end_seq + 1)
 
             for idx in range(known_idx, last_seq):
                 yield {
@@ -2133,6 +2177,10 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
             else:
                 no_fragment_score = 0
             known_idx = last_seq
+
+            if end_seq is not None and known_idx > end_seq:
+                self.write_debug(f'[{video_id}] Reached fragment {end_seq} for format {itag}')
+                return
 
             if not url_feed:
                 # Post-live: stop after first iteration

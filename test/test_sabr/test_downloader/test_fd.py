@@ -1,9 +1,14 @@
+import collections
 import os
+import time
 from unittest import mock
 
 import pytest
 from yt_dlp import YoutubeDL
+from yt_dlp.dependencies import protobug
 from yt_dlp.downloader.sabr import SabrFD
+from yt_dlp.downloader.sabr._state import SabrState, SabrStateFile
+from yt_dlp.downloader.sabr._writer import SabrFDFormatWriter
 from yt_dlp.utils import DownloadError
 from test.test_sabr.test_stream.helpers import (
     DEFAULT_AUDIO_FORMAT,
@@ -94,8 +99,8 @@ def test_sessions_allowed(ydl, format_groups):
     fd._check_live_sessions(fd._plan_sessions(format_groups))
 
 
-def _mock_live_format(format_id, format_type, filepath):
-    # A live format served by the mock server, downloaded from the live edge (without --live-from-start)
+def _mock_live_format(format_id, format_type, filepath, is_from_start):
+    # A live format served by the mock server
     return {
         'format_id': str(format_id.itag),
         'protocol': 'sabr',
@@ -104,7 +109,7 @@ def _mock_live_format(format_id, format_type, filepath):
         'filepath': filepath,
         'acodec': 'none' if format_type == 'video' else 'mp4a.40.2',
         'vcodec': 'none' if format_type == 'audio' else 'avc1.4d401f',
-        'is_from_start': False,
+        'is_from_start': is_from_start,
         '_sabr_config': {
             'client_name': 'web',
             'client_info': {'client_name': 'WEB', 'client_version': '1.0'},
@@ -119,29 +124,61 @@ def _mock_live_format(format_id, format_type, filepath):
     }
 
 
-@mock_time
-def test_deep_rewind_messages_without_live_from_start(logger, filename):
+class InterruptOnceLiveAVProfile(DeepRewindLiveAVProfile):
+    """Stops the download (as Ctrl+C twice would) at request interrupt_at_request, the first time it is reached"""
+
+    def get_parts(self, vpabr, url, request_number):
+        if request_number == self.options.get('interrupt_at_request') and not self.options.get('interrupted'):
+            self.options['interrupted'] = True
+            raise KeyboardInterrupt
+        return super().get_parts(vpabr, url, request_number)
+
+
+def _download_live(logger, filename, profile, youtube_args, is_from_start=True, finished_segments=None):
+    """Download a live stream from the mock server with the SABR downloader.
+    Records the segments each format finished in finished_segments (format id -> segment numbers)."""
     base = os.path.splitext(filename)[0]
     info_dict = {
         'requested_formats': [
-            _mock_live_format(DEFAULT_VIDEO_FORMAT, 'video', f'{base}.f{DEFAULT_VIDEO_FORMAT.itag}.mp4'),
-            _mock_live_format(DEFAULT_AUDIO_FORMAT, 'audio', f'{base}.f{DEFAULT_AUDIO_FORMAT.itag}.mp4'),
+            _mock_live_format(DEFAULT_VIDEO_FORMAT, 'video', f'{base}.f{DEFAULT_VIDEO_FORMAT.itag}.mp4', is_from_start),
+            _mock_live_format(DEFAULT_AUDIO_FORMAT, 'audio', f'{base}.f{DEFAULT_AUDIO_FORMAT.itag}.mp4', is_from_start),
         ],
         '_filename': filename,
     }
-    profile = DeepRewindLiveAVProfile({
-        'total_segments': 20, 'segment_target_duration_ms': SEGMENT_TARGET_DURATION_MS, 'dvr_segments': 6})
-    params = {
-        'logger': logger,
-        'noprogress': True,
-        'extractor_args': {'youtube': {'enable_live_deep_rewind': ['true']}},
-    }
+    if finished_segments is None:
+        finished_segments = collections.defaultdict(list)
+    original_end_segment = SabrFDFormatWriter.end_segment
+
+    def record_end_segment(writer, part):
+        original_end_segment(writer, part)
+        if not part.is_init_segment:
+            finished_segments[int(writer.info_dict['format_id'])].append(part.sequence_number)
+
+    params = {'logger': logger, 'noprogress': True, 'extractor_args': {'youtube': youtube_args}}
     with YoutubeDL(params) as ydl:
         rh = SabrRequestHandler(sabr_response_processor=profile)
-        with mock.patch.object(ydl, 'urlopen', rh.send):
+        with (
+            mock.patch.object(ydl, 'urlopen', rh.send),
+            mock.patch.object(SabrFDFormatWriter, 'end_segment', autospec=True, side_effect=record_end_segment),
+        ):
             SabrFD(ydl, ydl.params).real_download(filename, info_dict)
+    return finished_segments
 
-    messages = [call.args[0] for method in (logger.debug, logger.info, logger.warning) for call in method.call_args_list]
+
+def _live_profile(profile_class=DeepRewindLiveAVProfile, **options):
+    return profile_class({
+        'total_segments': 30, 'segment_target_duration_ms': SEGMENT_TARGET_DURATION_MS, 'dvr_segments': 6, **options})
+
+
+def _messages(logger):
+    return [call.args[0] for method in (logger.debug, logger.info, logger.warning) for call in method.call_args_list]
+
+
+@mock_time
+def test_deep_rewind_messages_without_live_from_start(logger, filename):
+    _download_live(logger, filename, _live_profile(), {'enable_live_deep_rewind': ['true']}, is_from_start=False)
+
+    messages = _messages(logger)
     assert any(msg.endswith('Enabled broadcast deep rewind. This feature is under development and experimental. '
                             'Unexpected behavior may occur and the integrity of the downloaded files cannot be guaranteed.')
                for msg in messages)
@@ -149,3 +186,63 @@ def test_deep_rewind_messages_without_live_from_start(logger, filename):
         '[download] Deep rewind will download any part of the stream skipped after the download starts; '
         'pass --live-from-start to download the stream from the beginning') in messages
     assert not any('has no effect' in msg for msg in messages)
+
+
+# Segment 7 is the latest when the download starts; 6 seconds is 3 segments of 2 seconds
+LIVE_EXTRA_SECS_ARGS = {'live_from_start_extra_secs': ['6']}
+
+
+class TestLiveFromStartExtraSecs:
+    @mock_time
+    def test_stops_after_extra_secs(self, logger, filename):
+        finished = _download_live(logger, filename, _live_profile(advertised_min_segment=1), LIVE_EXTRA_SECS_ARGS)
+
+        expected = list(range(1, 7 + 3 + 1))
+        assert finished == {DEFAULT_VIDEO_FORMAT.itag: expected, DEFAULT_AUDIO_FORMAT.itag: expected}
+        assert '[sabr:stream] Reached fragment 10; ending the download' in _messages(logger)
+
+    @pytest.mark.parametrize('youtube_args', [
+        {},
+        {'live_from_start_extra_secs': ['-1']},
+        {'live_from_start_extra_secs': ['abc']},
+        {'live_from_start_extra_secs': ['inf']},
+    ], ids=['not set', 'negative', 'not a number', 'infinite'])
+    @mock_time
+    def test_no_limit(self, logger, filename, youtube_args):
+        finished = _download_live(logger, filename, _live_profile(advertised_min_segment=1), youtube_args)
+
+        expected = list(range(1, 30 + 1))
+        assert finished == {DEFAULT_VIDEO_FORMAT.itag: expected, DEFAULT_AUDIO_FORMAT.itag: expected}
+
+    @mock_time
+    def test_not_used_without_live_from_start(self, logger, filename):
+        finished = _download_live(
+            logger, filename, _live_profile(advertised_min_segment=1), LIVE_EXTRA_SECS_ARGS, is_from_start=False)
+
+        assert max(finished[DEFAULT_VIDEO_FORMAT.itag]) == 30
+        assert not any('Downloading until fragment' in msg for msg in _messages(logger))
+
+    @mock_time
+    def test_resume_keeps_end(self, logger, filename):
+        # The first run is stopped after a few requests; the second run starts 20 seconds (10 segments) later
+        profile = _live_profile(InterruptOnceLiveAVProfile, advertised_min_segment=1, interrupt_at_request=4)
+        finished = collections.defaultdict(list)
+        with pytest.raises(KeyboardInterrupt):
+            _download_live(logger, filename, profile, LIVE_EXTRA_SECS_ARGS, finished_segments=finished)
+        first_run = dict(finished)
+        assert max(first_run[DEFAULT_VIDEO_FORMAT.itag]) < 10
+
+        base = os.path.splitext(filename)[0]
+        state_file = SabrStateFile(f'{base}.f{DEFAULT_VIDEO_FORMAT.itag}.mp4', fd=None)
+        assert protobug.loads(open(state_file.filename, 'rb').read(), SabrState).broadcast_start_head_sequence_number == 7
+
+        time.sleep(20)
+        _download_live(logger, filename, profile, LIVE_EXTRA_SECS_ARGS, finished_segments=finished)
+
+        # Still ends 6 seconds after segment 7, not after the latest segment when the second run started
+        expected = list(range(1, 7 + 3 + 1))
+        assert sorted(finished[DEFAULT_VIDEO_FORMAT.itag]) == expected
+        assert sorted(finished[DEFAULT_AUDIO_FORMAT.itag]) == expected
+        assert (
+            '[sabr:stream] Downloading until fragment 10: 6 seconds after fragment 7, '
+            'the latest when the download first started') in _messages(logger)

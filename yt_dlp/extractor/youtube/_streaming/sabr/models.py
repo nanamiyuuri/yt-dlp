@@ -26,6 +26,8 @@ class Segment:
     consumed: bool = False
     received_data_length: int = 0
     sequence_lmt: int | None = None
+    # Whether the segment is not passed on to the consumer (e.g. the format is discarded)
+    discard: bool = False
 
 
 @dataclasses.dataclass

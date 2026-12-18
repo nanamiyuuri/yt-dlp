@@ -143,6 +143,8 @@ class SabrProcessor:
         self.post_live = post_live
         self._is_broadcast = False
         self.video_id = video_id
+        # Last segment of a broadcast to pass on to the consumer; later segments are discarded
+        self.broadcast_end_sequence_number: int | None = None
 
         self._audio_format_selector = audio_selection
         self._video_format_selector = video_selection
@@ -366,7 +368,9 @@ class SabrProcessor:
         initialized_format.sequence_lmt = media_header.sequence_lmt
 
         consumed = False
-        discard = initialized_format.discard
+        discard = initialized_format.discard or (
+            not is_init_segment and self.broadcast_end_sequence_number is not None
+            and sequence_number > self.broadcast_end_sequence_number)
 
         # Guard: Check if sequence number is within any existing consumed range
         # The server should not send us any segments that are already consumed
@@ -445,7 +449,8 @@ class SabrProcessor:
             initialized_format=initialized_format,
             duration_estimated=not actual_duration_ms,
             consumed=consumed,
-            sequence_lmt=media_header.sequence_lmt)
+            sequence_lmt=media_header.sequence_lmt,
+            discard=discard)
 
         self.partial_segments[media_header.header_id] = segment
 
@@ -478,7 +483,7 @@ class SabrProcessor:
 
         segment_start_bytes = segment.received_data_length
         segment.received_data_length += content_length
-        if not (segment.consumed or segment.initialized_format.discard):
+        if not (segment.consumed or segment.discard):
             result.sabr_part = MediaSegmentDataSabrPart(
                 format_selector=segment.initialized_format.format_selector,
                 format_id=segment.format_id,
@@ -517,7 +522,7 @@ class SabrProcessor:
         if not segment.consumed:
             result.is_new_segment = True
 
-        if not (segment.consumed or segment.initialized_format.discard):
+        if not (segment.consumed or segment.discard):
             # This needs to be yielded AFTER we have processed the segment
             # So the consumer can see the updated consumed ranges and use them for e.g. syncing between concurrent streams
             result.sabr_part = MediaSegmentEndSabrPart(

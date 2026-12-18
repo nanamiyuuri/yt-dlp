@@ -164,6 +164,9 @@ class SabrStream:
     @param broadcast_segment_target_duration_sec: The target duration of broadcast segments in seconds.
     @param broadcast_segment_target_duration_tolerance_ms: The tolerance to accept for estimated duration of broadcast segment in milliseconds.
     @param enable_broadcast_deep_rewind: Enable experimental broadcast deep rewind.
+    @param broadcast_extra_duration_ms: Download a broadcast only until the segment this long after
+        the broadcast head segment when the download started (rounded up to whole segments). None for no limit.
+        Use restore_broadcast_start_head() to keep the same end when resuming.
     @param start_time_ms: The time in milliseconds to start playback from.
     @param po_token: Initial GVS PO Token.
     @param http_retries: The maximum number of times to retry a request before failing.
@@ -237,6 +240,7 @@ class SabrStream:
         pot_callback: PotCallback | None = None,
         reload_callback: ReloadCallback | None = None,
         enable_broadcast_deep_rewind: bool | None = None,
+        broadcast_extra_duration_ms: int | None = None,
     ):
 
         self.logger = logger
@@ -275,6 +279,13 @@ class SabrStream:
         if self.broadcast_unknown_heartbeat_wait_sec < 0:
             raise ValueError('broadcast_unknown_heartbeat_wait_sec must be greater than or equal to 0')
         self.enable_broadcast_deep_rewind = enable_broadcast_deep_rewind or False
+        if broadcast_extra_duration_ms is not None and broadcast_extra_duration_ms < 0:
+            raise ValueError('broadcast_extra_duration_ms must be greater than or equal to 0')
+        self.broadcast_extra_duration_ms = broadcast_extra_duration_ms
+        # Broadcast head segment when the download (first) started, which broadcast_extra_duration_ms counts from
+        self._broadcast_start_head_sequence_number: int | None = None
+        self._broadcast_start_head_restored = False
+        self._broadcast_end_logged = False
         self.expiry_threshold_sec = expiry_threshold_sec or DEFAULT_EXPIRY_THRESHOLD_SEC
         if self.expiry_threshold_sec <= 0:
             raise ValueError('expiry_threshold_sec must be greater than 0')
@@ -299,6 +310,8 @@ class SabrStream:
         self._deep_rewind_chain_ends: dict[str, int | None] = {}
         # Consecutive rewind requests that did not return any older segments
         self._deep_rewind_stalled_requests = 0
+        # Whether, as of the last check, deep rewind has downloaded every segment up to the broadcast end segment
+        self._deep_rewind_reached_end = False
         # First segment downloaded of each format: (sequence number, start time ms).
         # Deep rewind goes back to it if the download did not start from the requested start time (e.g. from the live edge).
         self._deep_rewind_origins: dict[str, tuple[int, int]] = {}
@@ -455,7 +468,9 @@ class SabrStream:
                 self._process_broadcast_deep_rewind()
 
                 self._check_end_of_stream()
-                self._check_stream_stall()
+                self._check_broadcast_end_segment()
+                if not self._consumed:
+                    self._check_stream_stall()
 
                 # Request successfully processed, next request is not a retry
                 self._is_retry = False
@@ -597,6 +612,13 @@ class SabrStream:
         self._log_part(part, protobug_obj=live_metadata)
         player_time_before_ms = self.processor.player_time_ms
         result = self.processor.process_live_metadata(live_metadata)
+        head_sequence_number = self.processor.broadcast_state.head_sequence_number
+        if (
+            self.broadcast_extra_duration_ms is not None
+            and self._broadcast_start_head_sequence_number is None
+            and head_sequence_number is not None
+        ):
+            self._set_broadcast_start_head(head_sequence_number)
         if result.seek_sabr_parts:
             self._report_broadcast_skip(player_time_before_ms, self.processor.player_time_ms)
         yield from result.seek_sabr_parts
@@ -906,6 +928,9 @@ class SabrStream:
         injected_ranges = []
         rewind_chain_ends: dict[str, int | None] = {}
         rewind_complete = True
+        # Segments after the broadcast end segment are not needed
+        end_sequence_number = self.processor.broadcast_end_sequence_number
+        reached_end = end_sequence_number is not None
         for izf in self._active_initialized_formats():
             if rewind_to_origin:
                 # Last consumed range in the cr chain from the first segment downloaded
@@ -913,6 +938,7 @@ class SabrStream:
                 chain = find_consumed_range_chain(origin[0], izf.consumed_ranges) if origin else []
                 if not chain:
                     # Nothing of this format has been downloaded yet, so there is nothing to rewind to
+                    reached_end = False
                     continue
                 rewind_cr = chain[-1]
             else:
@@ -932,10 +958,16 @@ class SabrStream:
 
             # Rewinding is done for this format once the chain from the rewind point
             # reaches the chain at the current player time (both resolve to the same last range).
+            # It is also done once that chain reaches the broadcast end segment.
             current_cr = find_consumed_range_by_time(
                 self.processor.player_time_ms, izf.consumed_ranges, tolerance_ms=tolerance_ms)
-            if rewind_cr is None or rewind_cr is not current_cr:
-                rewind_complete = False
+            format_reached_end = (
+                end_sequence_number is not None and rewind_cr is not None
+                and rewind_cr.end_sequence_number >= end_sequence_number)
+            if not format_reached_end:
+                reached_end = False
+                if rewind_cr is None or rewind_cr is not current_cr:
+                    rewind_complete = False
 
             rewind_chain_ends[str(izf.format_id)] = rewind_cr.end_sequence_number if rewind_cr else None
 
@@ -946,6 +978,7 @@ class SabrStream:
                 start_time_ms=self.processor.player_time_ms, duration_ms=0, start_sequence_number=None,
                 end_sequence_number=estimated_rewind_segment if rewind_cr is None else rewind_cr.end_sequence_number)))
 
+        self._deep_rewind_reached_end = reached_end
         if rewind_complete:
             if self._deep_rewind_state is DeepRewindState.ACTIVE:
                 self.logger.info(
@@ -1192,6 +1225,60 @@ class SabrStream:
             'Assuming reached end of stream.')
         self._consumed = True
 
+    # endregion
+
+    # region: Broadcast end segment (broadcast_extra_duration_ms)
+    @property
+    def broadcast_start_head_sequence_number(self) -> int | None:
+        return self._broadcast_start_head_sequence_number
+
+    @property
+    def broadcast_end_sequence_number(self) -> int | None:
+        return self.processor.broadcast_end_sequence_number
+
+    def restore_broadcast_start_head(self, sequence_number: int):
+        # Count broadcast_extra_duration_ms from the head when the download first started, e.g. when resuming.
+        # Must be called before any media segment is received.
+        if self.broadcast_extra_duration_ms is None:
+            return
+        self._broadcast_start_head_restored = True
+        self._set_broadcast_start_head(sequence_number)
+
+    def _set_broadcast_start_head(self, sequence_number: int):
+        self._broadcast_start_head_sequence_number = sequence_number
+        segment_duration_ms = self.processor.broadcast_segment_target_duration_sec * 1000
+        extra_segments = math.ceil(self.broadcast_extra_duration_ms / segment_duration_ms)
+        self.processor.broadcast_end_sequence_number = sequence_number + extra_segments
+
+    def _check_broadcast_end_segment(self):
+        end_sequence_number = self.processor.broadcast_end_sequence_number
+        if end_sequence_number is None:
+            return
+
+        if not self._broadcast_end_logged:
+            self._broadcast_end_logged = True
+            self.logger.info(
+                f'Downloading until fragment {end_sequence_number}: '
+                f'{self.broadcast_extra_duration_ms / 1000:g} seconds after fragment {self._broadcast_start_head_sequence_number}, '
+                f'the latest when the download {"first started" if self._broadcast_start_head_restored else "started"}')
+
+        if self._missing_initialized_format() or not all(
+            max((cr.end_sequence_number for cr in izf.consumed_ranges), default=-1) >= end_sequence_number
+            for izf in self._active_initialized_formats()
+        ):
+            return
+
+        if (
+            self.enable_broadcast_deep_rewind
+            and self._deep_rewind_state is not DeepRewindState.GAVE_UP
+            and not self._deep_rewind_reached_end
+        ):
+            self.logger.debug(
+                f'Reached fragment {end_sequence_number}, waiting for deep rewind to download the earlier fragments')
+            return
+
+        self.logger.info(f'Reached fragment {end_sequence_number}; ending the download')
+        self._consumed = True
     # endregion
 
     # region: Stream Stall Detection

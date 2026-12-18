@@ -36,6 +36,8 @@ class SabrState:
     init_segment: SabrStateInitSegment | None = protobug.field(3, default=None)
     sequences: list[SabrStateSequence] = protobug.field(4, default_factory=list)
     broadcast_id: protobug.String | None = protobug.field(5, default=None)
+    # Latest fragment of the live stream when the download first started (for live_from_start_extra_secs)
+    broadcast_start_head_sequence_number: protobug.Int32 | None = protobug.field(6, default=None)
 
 
 class SabrStateFile:

@@ -8,7 +8,7 @@ import time
 import typing
 from yt_dlp.globals import IN_CLI
 
-from yt_dlp.utils import traverse_obj, int_or_none, DownloadError, join_nonempty
+from yt_dlp.utils import traverse_obj, float_or_none, int_or_none, DownloadError, join_nonempty
 from ._base import SabrFDBase
 
 from ._writer import SabrFDFormatWriter
@@ -90,6 +90,13 @@ class SabrFdSession:
         # TODO(deep-rewind): remove when implemented
         self._enable_broadcast_deep_rewind = traverse_obj(
             self.fd.ydl.params, ('extractor_args', 'youtube', 'enable_live_deep_rewind', 0, {str}), get_all=False) == 'true'
+        # Stop this many seconds after the latest fragment when the download started (live streams with --live-from-start).
+        # The extractor warns about invalid values.
+        live_extra_secs = float_or_none(traverse_obj(
+            self.fd.ydl.params, ('extractor_args', 'youtube', 'live_from_start_extra_secs', 0), get_all=False))
+        self._live_extra_secs = (
+            live_extra_secs if live_extra_secs is not None and math.isfinite(live_extra_secs) and live_extra_secs >= 0
+            else None)
 
         # NOTE: the below may become outdated once callbacks are used
         # Consider them the initial values
@@ -134,6 +141,10 @@ class SabrFdSession:
                     '[download] Deep rewind will download any part of the stream skipped after the download starts; '
                     'pass --live-from-start to download the stream from the beginning')
 
+        broadcast_extra_duration_ms = None
+        if self._live_extra_secs is not None and self.is_broadcast and not self.is_post_live and self.live_from_start:
+            broadcast_extra_duration_ms = math.ceil(self._live_extra_secs * 1000)
+
         self.stream = SabrStream(
             urlopen=self.fd.ydl.urlopen,
             logger=create_sabrfd_logger(self.fd.ydl, prefix='sabr:stream'),
@@ -153,7 +164,8 @@ class SabrFdSession:
             heartbeat_callback=self.heartbeat_callback,
             pot_callback=self.pot_callback,
             reload_callback=self.reload_callback,
-            enable_broadcast_deep_rewind=self._enable_broadcast_deep_rewind)
+            enable_broadcast_deep_rewind=self._enable_broadcast_deep_rewind,
+            broadcast_extra_duration_ms=broadcast_extra_duration_ms)
 
         self.fd._prepare_multiline_status(len(self.writers) + 1)
 
@@ -287,6 +299,9 @@ class SabrFdSession:
                     part.format_id, consumed_ranges=consumed_ranges,
                     has_init_segment=resume_state.init_sequence)
                 self.fd.to_screen(f'[download] Resuming download for format {part.format_selector.display_name}')
+            # Keep counting live_from_start_extra_secs from when the download first started
+            if writer.broadcast_start_head_sequence_number is not None:
+                self.stream.restore_broadcast_start_head(writer.broadcast_start_head_sequence_number)
 
         elif isinstance(part, MediaSegmentInitSabrPart):
             writer = self.writers.get(part.format_selector.display_name)
@@ -301,6 +316,8 @@ class SabrFdSession:
             if not writer:
                 self.fd.report_warning(f'Unknown end format selector: {part.format_selector}')
                 return
+            # Saved with the resume state
+            writer.broadcast_start_head_sequence_number = self.stream.broadcast_start_head_sequence_number
             writer.end_segment(part)
 
         elif isinstance(part, BroadcastStateSabrPart):

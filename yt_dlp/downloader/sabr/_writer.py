@@ -48,6 +48,8 @@ class SabrFDFormatWriter:
         self._state = {}
         self._format_id = None
         self._broadcast_id = None
+        # Latest fragment of the live stream when the download first started; saved with the resume state
+        self.broadcast_start_head_sequence_number: int | None = None
 
         self.file = DiskFormatIOBackend(
             fd=self.fd,
@@ -81,6 +83,7 @@ class SabrFDFormatWriter:
             return
 
         document = self._load_sabr_state()
+        self.broadcast_start_head_sequence_number = document.broadcast_start_head_sequence_number
 
         if document.init_segment:
             init_segment = Segment(
@@ -295,6 +298,7 @@ class SabrFDFormatWriter:
 
     def _write_sabr_state(self):
         sabr_state = self._new_sabr_state()
+        sabr_state.broadcast_start_head_sequence_number = self.broadcast_start_head_sequence_number
 
         if not self._init_sequence or not self._init_sequence.sequence.first_segment:
             sabr_state.init_segment = None
