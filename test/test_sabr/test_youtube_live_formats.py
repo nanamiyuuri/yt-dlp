@@ -1,7 +1,11 @@
+import base64
+
 import pytest
 
 from test.helper import FakeYDL
+from yt_dlp.dependencies import protobug
 from yt_dlp.extractor import YoutubeIE
+from yt_dlp.extractor.youtube._proto.innertube.xtags import KeyValuePair, XTags
 from yt_dlp.extractor.youtube._video import (
     STREAMING_DATA_AVAILABLE_AT_TIMESTAMP,
     STREAMING_DATA_CLIENT_NAME,
@@ -214,3 +218,125 @@ class TestLiveFromStartSabrFormats:
             ('140', 'sabr', True),
             ('299', 'sabr', True),
         ]
+
+
+AUDIO_TRACKS = {
+    'en-US': {'displayName': 'English (United States) original', 'id': 'en-US.4', 'audioIsDefault': True},
+    'es': {'displayName': 'Spanish', 'id': 'es.3', 'audioIsDefault': False},
+}
+
+
+def make_xtags(lang):
+    return base64.urlsafe_b64encode(protobug.dumps(XTags(tags=[KeyValuePair(key='lang', value=lang)]))).decode()
+
+
+def with_audio_tracks(player_response):
+    """Offer the audio format in each audio track, as for a stream with dubbed audio"""
+    adaptive_formats = []
+    for fmt_stream in player_response['streamingData']['adaptiveFormats']:
+        if 'audioQuality' not in fmt_stream:
+            adaptive_formats.append(fmt_stream)
+            continue
+        for lang, audio_track in AUDIO_TRACKS.items():
+            adaptive_formats.append({**fmt_stream, 'audioTrack': dict(audio_track), 'xtags': make_xtags(lang)})
+    player_response['streamingData']['adaptiveFormats'] = adaptive_formats
+    return player_response
+
+
+def summarize_tracks(formats):
+    return sorted(
+        (f['format_id'], f.get('language'), f['protocol'] if f.get('protocol') else 'https', bool(f.get('is_from_start')))
+        for f in formats)
+
+
+def track_formats(formats, protocol='sabr'):
+    return {f['language']: f for f in formats if f['format_id'] == '140' and f.get('protocol') == protocol}
+
+
+class TestAudioTracks:
+    # Regression: the stream id of a format with an audio track held the whole audioTrack dict, which cannot
+    # be kept in a set, so extracting such a stream failed with "cannot use 'tuple' as a set element"
+
+    def test_sabr_replaces_https_per_audio_track(self):
+        formats = extract_formats([with_audio_tracks(make_player_response('tv'))])
+        assert summarize_tracks(formats) == [
+            ('140', 'en-US', 'sabr', True),
+            ('140', 'es', 'sabr', True),
+            ('299', None, 'sabr', True),
+        ]
+        # Each SABR format requests its own audio track
+        assert {lang: f['_sabr_config']['xtags'] for lang, f in track_formats(formats).items()} == {
+            lang: make_xtags(lang) for lang in AUDIO_TRACKS}
+
+    def test_sabr_replaces_https_from_earlier_client(self):
+        formats = extract_formats([
+            with_audio_tracks(make_player_response('tv_samsung', sabr=False)),
+            with_audio_tracks(make_player_response('web', https=False)),
+        ])
+        assert summarize_tracks(formats) == [
+            ('140', 'en-US', 'sabr', True),
+            ('140', 'es', 'sabr', True),
+            ('299', None, 'sabr', True),
+        ]
+        assert all(f['_sabr_config']['client_name'] == 'web' for f in formats)
+
+    def test_https_kept_for_audio_track_without_sabr(self):
+        # The second client offers only one of the audio tracks over SABR
+        web = with_audio_tracks(make_player_response('web', https=False))
+        web['streamingData']['adaptiveFormats'] = [
+            fmt_stream for fmt_stream in web['streamingData']['adaptiveFormats']
+            if fmt_stream.get('audioTrack', {}).get('id') != 'es.3']
+        formats = extract_formats([with_audio_tracks(make_player_response('tv_samsung', sabr=False)), web])
+        assert summarize_tracks(formats) == [
+            ('140', 'en-US', 'sabr', True),
+            ('140', 'es', 'https', True),
+            ('299', None, 'sabr', True),
+        ]
+
+    def test_duplicate_formats(self):
+        formats = extract_formats([with_audio_tracks(make_player_response('tv'))], format_types=['duplicate'])
+        assert summarize_tracks(formats) == [
+            ('140', 'en-US', 'https', True),
+            ('140', 'en-US', 'sabr', True),
+            ('140', 'es', 'https', True),
+            ('140', 'es', 'sabr', True),
+            ('299', None, 'https', True),
+            ('299', None, 'sabr', True),
+        ]
+
+    @pytest.mark.parametrize('live_status', ['is_live', 'post_live'])
+    def test_without_live_from_start(self, live_status):
+        formats = extract_formats(
+            [with_audio_tracks(make_player_response('tv'))], live_status=live_status, live_from_start=False)
+        assert summarize_tracks(formats) == [
+            ('140', 'en-US', 'sabr', False),
+            ('140', 'es', 'sabr', False),
+            ('299', None, 'sabr', False),
+        ]
+
+    def test_not_live(self):
+        formats = extract_formats(
+            [with_audio_tracks(make_player_response('web', https=False, live=False))],
+            live_status='not_live', live_from_start=False)
+        assert summarize_tracks(formats) == [
+            ('140', 'en-US', 'sabr', False),
+            ('140', 'es', 'sabr', False),
+            ('299', None, 'sabr', False),
+        ]
+
+    @pytest.mark.parametrize('live_status', ['is_live', 'post_live'])
+    def test_copies_of_other_clients_kept_per_audio_track(self, live_status):
+        formats = extract_formats([
+            with_audio_tracks(make_player_response('mweb', https=False, itags=('140',))),
+            with_audio_tracks(make_player_response('web', https=False)),
+        ], live_status=live_status)
+        assert summarize_tracks(formats) == [
+            ('140', 'en-US', 'sabr', live_status == 'is_live'),
+            ('140', 'es', 'sabr', live_status == 'is_live'),
+            ('299', None, 'sabr', live_status == 'is_live'),
+        ]
+        for lang, fmt in track_formats(formats).items():
+            assert fmt['_merge_source'] == 'mweb'
+            assert list(fmt['_merge_source_alternatives']) == ['web']
+            # The copy is of the same audio track
+            assert fmt['_merge_source_alternatives']['web']['_sabr_config']['xtags'] == make_xtags(lang)

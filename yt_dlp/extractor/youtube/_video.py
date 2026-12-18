@@ -3716,7 +3716,9 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
             player_url = player_url_map.get(client_name)
 
             def get_stream_id(fmt_stream):
-                return str_or_none(fmt_stream.get('itag')), traverse_obj(fmt_stream, 'audioTrack', 'id'), fmt_stream.get('isDrc')
+                # The audio track's id rather than the whole audioTrack dict: stream ids are also kept
+                # in sets and used as dict keys, so they must be hashable
+                return str_or_none(fmt_stream.get('itag')), traverse_obj(fmt_stream, ('audioTrack', 'id')), fmt_stream.get('isDrc')
 
             def process_format_stream(fmt_stream, proto, missing_pot, super_resolution=False, is_broken=False):
                 itag = str_or_none(fmt_stream.get('itag'))
