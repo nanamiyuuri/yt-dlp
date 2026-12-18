@@ -838,11 +838,6 @@ class SabrStream:
     # endregion
 
     # region: broadcast deep rewind
-    @property
-    def deep_rewind_gave_up(self) -> bool:
-        # The server stopped returning older segments, so deep rewind will not download any more of them
-        return self._deep_rewind_state is DeepRewindState.GAVE_UP
-
     def _deep_rewind_pending(self) -> bool:
         # Deep rewind is currently fetching older segments, so the stream should not be considered ended yet
         return self.enable_broadcast_deep_rewind and self._deep_rewind_state is DeepRewindState.ACTIVE

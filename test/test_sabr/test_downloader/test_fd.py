@@ -1,6 +1,19 @@
+import os
+from unittest import mock
+
 import pytest
+from yt_dlp import YoutubeDL
 from yt_dlp.downloader.sabr import SabrFD
 from yt_dlp.utils import DownloadError
+from test.test_sabr.test_stream.helpers import (
+    DEFAULT_AUDIO_FORMAT,
+    DEFAULT_VIDEO_FORMAT,
+    VALID_LIVE_URL,
+    VIDEO_PLAYBACK_USTREAMER_CONFIG,
+    SabrRequestHandler,
+    mock_time,
+)
+from test.test_sabr.test_stream.test_deep_rewind import SEGMENT_TARGET_DURATION_MS, DeepRewindLiveAVProfile
 
 
 @pytest.mark.parametrize('requested_formats, expected', [
@@ -79,3 +92,60 @@ def test_live_formats_split_error_message(ydl):
 def test_sessions_allowed(ydl, format_groups):
     fd = SabrFD(ydl, {})
     fd._check_live_sessions(fd._plan_sessions(format_groups))
+
+
+def _mock_live_format(format_id, format_type, filepath):
+    # A live format served by the mock server, downloaded from the live edge (without --live-from-start)
+    return {
+        'format_id': str(format_id.itag),
+        'protocol': 'sabr',
+        'url': VALID_LIVE_URL,
+        'ext': 'mp4',
+        'filepath': filepath,
+        'acodec': 'none' if format_type == 'video' else 'mp4a.40.2',
+        'vcodec': 'none' if format_type == 'audio' else 'avc1.4d401f',
+        'is_from_start': False,
+        '_sabr_config': {
+            'client_name': 'web',
+            'client_info': {'client_name': 'WEB', 'client_version': '1.0'},
+            'video_playback_ustreamer_config': VIDEO_PLAYBACK_USTREAMER_CONFIG,
+            'live_status': 'is_live',
+            'video_id': 'test_video_id',
+            'itag': format_id.itag,
+            'last_modified': format_id.lmt,
+            'target_duration_sec': SEGMENT_TARGET_DURATION_MS // 1000,
+            'reload_config_fn': lambda *_: None,
+        },
+    }
+
+
+@mock_time
+def test_deep_rewind_messages_without_live_from_start(logger, filename):
+    base = os.path.splitext(filename)[0]
+    info_dict = {
+        'requested_formats': [
+            _mock_live_format(DEFAULT_VIDEO_FORMAT, 'video', f'{base}.f{DEFAULT_VIDEO_FORMAT.itag}.mp4'),
+            _mock_live_format(DEFAULT_AUDIO_FORMAT, 'audio', f'{base}.f{DEFAULT_AUDIO_FORMAT.itag}.mp4'),
+        ],
+        '_filename': filename,
+    }
+    profile = DeepRewindLiveAVProfile({
+        'total_segments': 20, 'segment_target_duration_ms': SEGMENT_TARGET_DURATION_MS, 'dvr_segments': 6})
+    params = {
+        'logger': logger,
+        'noprogress': True,
+        'extractor_args': {'youtube': {'enable_live_deep_rewind': ['true']}},
+    }
+    with YoutubeDL(params) as ydl:
+        rh = SabrRequestHandler(sabr_response_processor=profile)
+        with mock.patch.object(ydl, 'urlopen', rh.send):
+            SabrFD(ydl, ydl.params).real_download(filename, info_dict)
+
+    messages = [call.args[0] for method in (logger.debug, logger.info, logger.warning) for call in method.call_args_list]
+    assert any(msg.endswith('Enabled broadcast deep rewind. This feature is under development and experimental. '
+                            'Unexpected behavior may occur and the integrity of the downloaded files cannot be guaranteed.')
+               for msg in messages)
+    assert (
+        '[download] Deep rewind will download any part of the stream skipped after the download starts; '
+        'pass --live-from-start to download the stream from the beginning') in messages
+    assert not any('has no effect' in msg for msg in messages)

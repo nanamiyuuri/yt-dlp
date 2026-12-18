@@ -2,11 +2,8 @@ from __future__ import annotations
 import collections
 import contextlib
 import itertools
-import json
 import math
-import os
 import signal
-import tempfile
 import time
 import typing
 from yt_dlp.globals import IN_CLI
@@ -54,40 +51,6 @@ if typing.TYPE_CHECKING:
 USER_FORCE_QUIT_WINDOW_SEC = 2.0
 
 
-class SabrFmtinfoFile:
-    """<output>.fmtinfo.json of a deep rewind download from the start.
-
-    It has the video and audio formats whose start is known, and whether deep rewind started
-    all of them from segment 1. It is rewritten when the start of another format becomes known,
-    e.g. when the audio format is downloaded after the video format.
-    """
-
-    def __init__(self, fd, filename):
-        self.fd = fd
-        self.filename = filename
-        # format type ('video' or 'audio') -> (format number, whether it starts from segment 1)
-        self._formats: dict[str, tuple[int | None, bool]] = {}
-
-    def update(self, formats: dict[str, tuple[int | None, bool]]):
-        if all(self._formats.get(format_type) == value for format_type, value in formats.items()):
-            return
-        self._formats.update(formats)
-        self._write()
-
-    def _write(self):
-        fmtinfo = {
-            'video': traverse_obj(self._formats, ('video', 0)),
-            'audio': traverse_obj(self._formats, ('audio', 0)),
-            'deep_rewind_from_frag_1': all(from_frag_1 for _, from_frag_1 in self._formats.values()),
-        }
-        with self.fd.break_multiline():
-            self.fd.to_screen(f'[info] Writing format info to: {self.filename}')
-            try:
-                _write_text_atomically(self.filename, json.dumps(fmtinfo, indent=4) + '\n')
-            except OSError as e:
-                self.fd.report_warning(f'Unable to write format info: {e}')
-
-
 class SabrFdSession:
     def __init__(
         self,
@@ -109,7 +72,6 @@ class SabrFdSession:
         live_from_start: bool,
         target_duration_sec: int | None,
         live_status: str | None,
-        fmtinfo: SabrFmtinfoFile | None = None,
     ):
         self.fd = fd
         self.video_id = video_id
@@ -122,9 +84,6 @@ class SabrFdSession:
         self.live_from_start = live_from_start
         self.target_duration_sec = target_duration_sec
         self.live_status = live_status
-        self.fmtinfo = fmtinfo
-        # Formats whose start is not in the format info file yet, by format type
-        self._fmtinfo_pending_formats: dict[str, dict] = {}
         self.writers: dict[str, SabrFDFormatWriter] = {}
         self.stream = None
         self._logged_dvr_message = False
@@ -174,12 +133,6 @@ class SabrFdSession:
                 self.fd.to_screen(
                     '[download] Deep rewind will download any part of the stream skipped after the download starts; '
                     'pass --live-from-start to download the stream from the beginning')
-
-        # With deep rewind, write which formats are downloaded and whether deep rewind started them from segment 1
-        if self.fmtinfo and self._enable_broadcast_deep_rewind and self.is_broadcast and start_time_ms == 0:
-            self._fmtinfo_pending_formats = {
-                format_type: fmt for format_type, fmt in (('video', self.video_format), ('audio', self.audio_format))
-                if fmt}
 
         self.stream = SabrStream(
             urlopen=self.fd.ydl.urlopen,
@@ -334,7 +287,6 @@ class SabrFdSession:
                     part.format_id, consumed_ranges=consumed_ranges,
                     has_init_segment=resume_state.init_sequence)
                 self.fd.to_screen(f'[download] Resuming download for format {part.format_selector.display_name}')
-            self._update_fmtinfo()
 
         elif isinstance(part, MediaSegmentInitSabrPart):
             writer = self.writers.get(part.format_selector.display_name)
@@ -350,7 +302,6 @@ class SabrFdSession:
                 self.fd.report_warning(f'Unknown end format selector: {part.format_selector}')
                 return
             writer.end_segment(part)
-            self._update_fmtinfo()
 
         elif isinstance(part, BroadcastStateSabrPart):
             if not part.full_stream_available:
@@ -379,43 +330,6 @@ class SabrFdSession:
 
     # endregion
 
-    # region: format info file
-    def _format_start_segment(self, fmt):
-        # The first finished segment number of the format, or None if it has none yet
-        writer = self.writers.get(fmt['display_name'])
-        return min((
-            sequence.first_segment.sequence_number for sequence in writer.state.sequences
-            if sequence.first_segment and sequence.first_segment.sequence_number is not None), default=None)
-
-    def _format_from_frag_1(self, fmt, finished=False):
-        # Whether deep rewind started the format from segment 1, once it is known; otherwise None.
-        # Deep rewind cannot download segment 0, so it starts a format from segment 1,
-        # while a format that got the start of the stream without deep rewind starts from segment 0.
-        start_segment = self._format_start_segment(fmt)
-        if start_segment in (0, 1):
-            return start_segment == 1
-        if finished or self.stream.deep_rewind_gave_up:
-            return False
-        # Deep rewind may still download segment 1
-        return None
-
-    def _update_fmtinfo(self, finished=False):
-        known_formats = {}
-        for format_type, fmt in list(self._fmtinfo_pending_formats.items()):
-            from_frag_1 = self._format_from_frag_1(fmt, finished)
-            if from_frag_1 is None:
-                continue
-            del self._fmtinfo_pending_formats[format_type]
-            known_formats[format_type] = (self._format_number(fmt), from_frag_1)
-        if known_formats:
-            self.fmtinfo.update(known_formats)
-
-    @staticmethod
-    def _format_number(fmt):
-        return getattr(fmt.get('format_id'), 'itag', None) if fmt else None
-
-    # endregion
-
     # region: finalization
     def _count_writer_segments(self, writer):
         return sum(
@@ -424,9 +338,6 @@ class SabrFdSession:
             for sequence in writer.state.sequences)
 
     def _finish_formats(self):
-        # Before the writers merge their sequences, while their state still has the first segments
-        self._update_fmtinfo(finished=True)
-
         # Live and Post-Live formats should have the same segment count.
         # If there is a mismatch, likely one format is missing segments.
         # This usually only happens on resuming a livestream download, such as:
@@ -564,21 +475,8 @@ class SabrFD(SabrFDBase):
             f'Select at most one video and one audio format, both from the same client; '
             f'to restrict extraction to one client, use --extractor-args "youtube:player_client=CLIENT"')
 
-    @staticmethod
-    def _fmtinfo_filename(filename, info_dict):
-        if filename == '-':
-            return None
-        # The downloader is given the path in the temporary folder (--paths temp:);
-        # the format info file goes next to the final output file instead.
-        if output_filename := info_dict.get('_filename'):
-            filename = os.path.join(os.path.dirname(output_filename), os.path.basename(filename))
-        return f'{filename}.fmtinfo.json'
-
     def real_download(self, filename, info_dict):
         format_groups = self._group_formats_by_client(filename, info_dict)
-        fmtinfo_filename = self._fmtinfo_filename(filename, info_dict)
-        # Shared by the sessions, so that formats downloaded one after another end up in the same file
-        fmtinfo = fmtinfo_filename and SabrFmtinfoFile(self, fmtinfo_filename)
 
         is_test = self.params.get('test', False)
         resume = self.params.get('continuedl', True)
@@ -607,8 +505,7 @@ class SabrFD(SabrFDBase):
                 client_info=format_group['client_info'],
                 live_from_start=format_group['live_from_start'],
                 target_duration_sec=format_group.get('target_duration_sec', None),
-                live_status=format_group.get('live_status'),
-                fmtinfo=fmtinfo)
+                live_status=format_group.get('live_status'))
             session.run()
         return True
 
@@ -738,23 +635,6 @@ class SabrFD(SabrFDBase):
             yield
         finally:
             self._prepare_multiline_status(lines)
-
-
-def _write_text_atomically(filename, text):
-    # Write to a temporary file and replace the target with it, so that readers never see a partial file
-    dirname = os.path.dirname(filename)
-    if dirname:
-        os.makedirs(dirname, exist_ok=True)
-    tf = tempfile.NamedTemporaryFile(
-        'w', encoding='utf-8', dir=dirname or '.', prefix=f'{os.path.basename(filename)}.', suffix='.tmp', delete=False)
-    try:
-        with tf:
-            tf.write(text)
-        os.replace(tf.name, filename)
-    except Exception:
-        with contextlib.suppress(OSError):
-            os.remove(tf.name)
-        raise
 
 
 def format_type(f):
